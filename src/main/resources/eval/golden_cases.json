@@ -1,0 +1,47 @@
+[
+  {
+    "id": "create-knowledge-01",
+    "module": "module_create",
+    "input": {
+      "field": "AI",
+      "direction": "AI 工具教程",
+      "idea": "如何用 AI 自动化剪辑视频",
+      "partition": "knowledge",
+      "style": "干货"
+    },
+    "expectations": {
+      "min_ideas": 2,
+      "min_titles": 2
+    }
+  },
+  {
+    "id": "create-life-01",
+    "module": "module_create",
+    "input": {
+      "field": "生活",
+      "direction": "日常 vlog",
+      "idea": "一个人在家做饭的一天",
+      "partition": "life",
+      "style": "治愈"
+    },
+    "expectations": {
+      "min_ideas": 2,
+      "min_titles": 2
+    }
+  },
+  {
+    "id": "create-game-01",
+    "module": "module_create",
+    "input": {
+      "field": "游戏",
+      "direction": "游戏攻略",
+      "idea": "原神新角色测评",
+      "partition": "game",
+      "style": "干货"
+    },
+    "expectations": {
+      "min_ideas": 2,
+      "min_titles": 2
+    }
+  }
+]

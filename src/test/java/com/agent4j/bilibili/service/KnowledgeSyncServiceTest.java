@@ -29,7 +29,9 @@ class KnowledgeSyncServiceTest {
                 new com.agent4j.bilibili.vectorstore.ChromaVectorStore(properties, objectMapper);
         SemanticEmbeddingService semanticEmbeddingService =
                 new SemanticEmbeddingService(localEmbeddingService, properties, objectMapper);
-        return new KnowledgeBaseService(properties, objectMapper, localEmbeddingService, chromaVectorStore, semanticEmbeddingService);
+        Bm25IndexService bm25IndexService = new Bm25IndexService();
+        RerankerService rerankerService = new RerankerService(localEmbeddingService);
+        return new KnowledgeBaseService(properties, objectMapper, localEmbeddingService, chromaVectorStore, semanticEmbeddingService, bm25IndexService, rerankerService);
     }
 
     @Test

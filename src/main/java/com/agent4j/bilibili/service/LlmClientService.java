@@ -1,6 +1,7 @@
 package com.agent4j.bilibili.service;
 
 import com.agent4j.bilibili.config.AppProperties;
+import com.agent4j.bilibili.security.PromptGuardService;
 import com.agent4j.bilibili.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,21 +25,26 @@ public class LlmClientService {
     private final AppProperties properties;
     private final RuntimeLlmConfigService runtimeLlmConfigService;
     private final ObjectMapper objectMapper;
+    private final PromptGuardService promptGuardService;
 
     /**
      * 创建 LLM 客户端服务。
      *
      * @param properties 系统配置
+     * @param runtimeLlmConfigService 运行时 LLM 配置
      * @param objectMapper JSON 映射器
+     * @param promptGuardService Prompt 注入防护
      */
     public LlmClientService(
             AppProperties properties,
             RuntimeLlmConfigService runtimeLlmConfigService,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            PromptGuardService promptGuardService
     ) {
         this.properties = properties;
         this.runtimeLlmConfigService = runtimeLlmConfigService;
         this.objectMapper = objectMapper;
+        this.promptGuardService = promptGuardService;
     }
 
     /**
@@ -126,13 +132,16 @@ public class LlmClientService {
         if (config == null) {
             throw new IllegalStateException("LLM unavailable: runtime configuration is missing.");
         }
+        /* Prompt 注入防护：清理用户输入 + 系统提示安全后缀 */
+        String safeUserPrompt = promptGuardService.sanitizeInput(userPrompt);
+        String safeSystemPrompt = systemPrompt + PromptGuardService.SYSTEM_GUARD_SUFFIX;
         int attempts = Math.max(1, properties.getLlmMaxRetries() + 1);
         RuntimeException lastError = null;
         for (int attempt = 1; attempt <= attempts; attempt++) {
             try {
                 List<ChatMessage> messages = List.of(
-                        SystemMessage.from(systemPrompt),
-                        UserMessage.from(userPrompt)
+                        SystemMessage.from(safeSystemPrompt),
+                        UserMessage.from(safeUserPrompt)
                 );
                 ChatResponse response = chatModel(config).chat(
                         ChatRequest.builder()

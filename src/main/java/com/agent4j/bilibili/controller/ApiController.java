@@ -1,7 +1,10 @@
 package com.agent4j.bilibili.controller;
 
+import com.agent4j.bilibili.service.CacheService;
 import com.agent4j.bilibili.service.ChatSessionService;
 import com.agent4j.bilibili.service.KnowledgeBaseService;
+import com.agent4j.bilibili.service.MetricsService;
+import com.agent4j.bilibili.evaluation.EvalRunner;
 import com.agent4j.bilibili.service.KnowledgeSyncService;
 import com.agent4j.bilibili.service.KnowledgeUpdateJobService;
 import com.agent4j.bilibili.service.LongTermMemoryService;
@@ -42,6 +45,9 @@ public class ApiController {
     private final KnowledgeUpdateJobService knowledgeUpdateJobService;
     private final ChatSessionService chatSessionService;
     private final SseEmitterService sseEmitterService;
+    private final CacheService cacheService;
+    private final MetricsService metricsService;
+    private final EvalRunner evalRunner;
     private final ExecutorService sseExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "sse-task");
         t.setDaemon(true);
@@ -53,6 +59,15 @@ public class ApiController {
      * @param workspaceService 工作台服务
      * @param llmClientService LLM 客户端服务
      * @param runtimeInfoService 运行时信息服务
+     * @param knowledgeBaseService 知识库服务
+     * @param knowledgeSyncService 知识库同步服务
+     * @param longTermMemoryService 长期记忆服务
+     * @param knowledgeUpdateJobService 知识库更新任务服务
+     * @param chatSessionService 聊天会话服务
+     * @param sseEmitterService SSE 服务
+     * @param cacheService 缓存服务
+     * @param metricsService 性能指标服务
+     * @param evalRunner 评估框架
      */
     public ApiController(
             WorkspaceService workspaceService,
@@ -63,7 +78,10 @@ public class ApiController {
             LongTermMemoryService longTermMemoryService,
             KnowledgeUpdateJobService knowledgeUpdateJobService,
             ChatSessionService chatSessionService,
-            SseEmitterService sseEmitterService
+            SseEmitterService sseEmitterService,
+            CacheService cacheService,
+            MetricsService metricsService,
+            EvalRunner evalRunner
     ) {
         this.workspaceService = workspaceService;
         this.llmClientService = llmClientService;
@@ -74,6 +92,9 @@ public class ApiController {
         this.knowledgeUpdateJobService = knowledgeUpdateJobService;
         this.chatSessionService = chatSessionService;
         this.sseEmitterService = sseEmitterService;
+        this.cacheService = cacheService;
+        this.metricsService = metricsService;
+        this.evalRunner = evalRunner;
     }
 
     /**
@@ -406,6 +427,52 @@ public class ApiController {
             return ApiResponse.success(Map.of("job_id", jobId, "status", "not_found"));
         }
         return ApiResponse.success(Map.of("job_id", jobId, "status", "running"));
+    }
+
+    /**
+     * 获取缓存命中统计。
+     */
+    @GetMapping("/cache-stats")
+    public ApiResponse<Map<String, Object>> cacheStats() {
+        return ApiResponse.success(cacheService.stats());
+    }
+
+    /**
+     * 获取性能指标汇总。
+     */
+    @GetMapping("/metrics")
+    public ApiResponse<List<Map<String, Object>>> metrics() {
+        return ApiResponse.success(metricsService.summaryTable());
+    }
+
+    /**
+     * 重置性能指标。
+     */
+    @PostMapping("/metrics/reset")
+    public ApiResponse<Map<String, Object>> metricsReset(@RequestBody Map<String, Object> body) {
+        if (!"yes".equals(String.valueOf(body.getOrDefault("confirm", "")))) {
+            throw new IllegalArgumentException("请传入 {\"confirm\": \"yes\"} 确认重置。");
+        }
+        metricsService.reset();
+        return ApiResponse.success(Map.of("reset", true));
+    }
+
+    /**
+     * 运行评估套件。
+     */
+    @PostMapping("/eval/run")
+    public ApiResponse<Map<String, Object>> evalRun(@RequestBody Map<String, Object> body) {
+        String casesPath = String.valueOf(body.getOrDefault("cases_path", "src/main/resources/eval/golden_cases.json"));
+        java.nio.file.Path path = java.nio.file.Path.of(casesPath);
+        if (java.nio.file.Files.notExists(path)) {
+            throw new IllegalArgumentException("评估用例文件不存在：" + casesPath);
+        }
+        List<Map<String, Object>> cases = evalRunner.loadGoldenCases(path);
+        if (cases.isEmpty()) {
+            throw new IllegalArgumentException("评估用例为空。");
+        }
+        Map<String, Object> report = evalRunner.runSuite(cases, input -> workspaceService.moduleCreate(input));
+        return ApiResponse.success(report);
     }
 
     /**

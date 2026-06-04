@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BiliAgent 控制面板</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f1117; color: #e0e0e0; padding: 24px; }
+        h1 { font-size: 24px; margin-bottom: 24px; color: #fff; }
+        h2 { font-size: 18px; margin: 24px 0 12px; color: #a0a0a0; }
+        .card { background: #1a1d27; border-radius: 12px; padding: 20px; margin-bottom: 16px; border: 1px solid #2a2d3a; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #2a2d3a; font-size: 14px; }
+        th { color: #888; font-weight: 600; }
+        td { color: #e0e0e0; }
+        .success-rate { color: #4ade80; }
+        .warn-rate { color: #fbbf24; }
+        .fail-rate { color: #f87171; }
+        .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px; }
+        .stat-box { background: #1a1d27; border-radius: 12px; padding: 20px; border: 1px solid #2a2d3a; }
+        .stat-label { font-size: 13px; color: #888; margin-bottom: 8px; }
+        .stat-value { font-size: 28px; font-weight: 700; color: #fff; }
+        .refresh-btn { background: #3b82f6; color: #fff; border: none; padding: 8px 20px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 16px; }
+        .refresh-btn:hover { background: #2563eb; }
+        .bar { height: 20px; border-radius: 4px; display: inline-block; min-width: 4px; }
+        .bar-direct { background: #3b82f6; }
+        .bar-fast { background: #22c55e; }
+        .bar-agent { background: #f59e0b; }
+        .bar-rules { background: #a855f7; }
+        .legend { display: flex; gap: 16px; margin: 8px 0; font-size: 13px; }
+        .legend-item { display: flex; align-items: center; gap: 4px; }
+        .legend-dot { width: 12px; height: 12px; border-radius: 3px; }
+        .empty-state { text-align: center; padding: 40px; color: #666; }
+    </style>
+</head>
+<body>
+    <h1>📊 BiliAgent 控制面板</h1>
+    <button class="refresh-btn" onclick="loadData()">🔄 刷新数据</button>
+
+    <div id="cache-stats" class="stat-grid"></div>
+    <h2>延迟与调用统计</h2>
+    <div id="metrics-table" class="card"></div>
+    <h2>路径分布</h2>
+    <div id="path-distribution" class="card"></div>
+
+    <script>
+        async function loadData() {
+            try {
+                const [metricsRes, cacheRes] = await Promise.all([
+                    fetch('/api/metrics').then(r => r.json()),
+                    fetch('/api/cache-stats').then(r => r.json())
+                ]);
+                renderCacheStats(cacheRes.data || {});
+                renderMetrics(metricsRes.data || []);
+            } catch (e) {
+                document.getElementById('metrics-table').innerHTML = '<div class="empty-state">加载失败：' + e.message + '</div>';
+            }
+        }
+
+        function renderCacheStats(data) {
+            const container = document.getElementById('cache-stats');
+            let html = '';
+            for (const [name, stats] of Object.entries(data)) {
+                const label = name.replace('_cache', '').replace('_', ' ');
+                const active = stats.active || 0;
+                const total = stats.total_entries || 0;
+                html += `<div class="stat-box"><div class="stat-label">${label} 缓存</div><div class="stat-value">${active}</div><div style="color:#888;font-size:13px">活跃 / ${total} 总计</div></div>`;
+            }
+            container.innerHTML = html || '<div class="empty-state">暂无缓存数据</div>';
+        }
+
+        function renderMetrics(data) {
+            const container = document.getElementById('metrics-table');
+            if (!data.length) { container.innerHTML = '<div class="empty-state">暂无指标数据，发起一些请求后再来看</div>'; return; }
+
+            let html = '<table><tr><th>模块</th><th>路径</th><th>调用数</th><th>P50(ms)</th><th>P95(ms)</th><th>成功率</th></tr>';
+            const pathTotals = {};
+            for (const row of data) {
+                const rate = row.success_rate || 0;
+                const rateClass = rate >= 95 ? 'success-rate' : rate >= 80 ? 'warn-rate' : 'fail-rate';
+                html += `<tr><td>${row.module}</td><td>${row.path}</td><td>${row.total_calls}</td><td>${row.p50_ms}</td><td>${row.p95_ms}</td><td class="${rateClass}">${rate}%</td></tr>`;
+                pathTotals[row.path] = (pathTotals[row.path] || 0) + (row.total_calls || 0);
+            }
+            html += '</table>';
+            container.innerHTML = html;
+
+            const distContainer = document.getElementById('path-distribution');
+            const total = Object.values(pathTotals).reduce((a, b) => a + b, 0);
+            if (!total) { distContainer.innerHTML = '<div class="empty-state">暂无调用数据</div>'; return; }
+
+            const colors = { direct: 'bar-direct', fast: 'bar-fast', agent: 'bar-agent', rules: 'bar-rules' };
+            let barHtml = '<div class="legend">';
+            for (const [path, count] of Object.entries(pathTotals)) {
+                const pct = Math.round(count * 100 / total);
+                barHtml += `<span class="legend-item"><span class="legend-dot ${colors[path] || 'bar-direct'}"></span>${path}: ${pct}%</span>`;
+            }
+            barHtml += '</div><div style="display:flex;height:32px;border-radius:6px;overflow:hidden;margin-top:8px">';
+            for (const [path, count] of Object.entries(pathTotals)) {
+                const pct = Math.max(1, Math.round(count * 100 / total));
+                barHtml += `<div class="bar ${colors[path] || 'bar-direct'}" style="width:${pct}%" title="${path}: ${count}次"></div>`;
+            }
+            barHtml += '</div>';
+            distContainer.innerHTML = barHtml;
+        }
+
+        loadData();
+    </script>
+</body>
+</html>

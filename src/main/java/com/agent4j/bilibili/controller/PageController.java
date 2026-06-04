@@ -15,4 +15,14 @@ public class PageController {
     public String index() {
         return "forward:/index.html";
     }
+
+    /**
+     * 转发 Dashboard 请求到静态页面。
+     *
+     * @return Dashboard 静态资源路径
+     */
+    @GetMapping("/dashboard")
+    public String dashboard() {
+        return "forward:/dashboard.html";
+    }
 }

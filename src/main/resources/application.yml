@@ -25,6 +25,7 @@ app:
   llm-max-retries: ${LLM_MAX_RETRIES:2}
   llm-retry-backoff-seconds: ${LLM_RETRY_BACKOFF_SECONDS:1.6}
   serpapi-api-key: ${SERPAPI_API_KEY:}
+  tavily-api-key: ${TAVILY_API_KEY:}
   vector-db-path: ${VECTOR_DB_PATH:./vector_db}
   embedding-model-name: ${EMBEDDING_MODEL_NAME:BAAI/bge-small-zh-v1.5}
   embedding-cache-dir: ${EMBEDDING_CACHE_DIR:./model_cache}

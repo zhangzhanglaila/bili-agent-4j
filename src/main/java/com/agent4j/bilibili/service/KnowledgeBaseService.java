@@ -33,6 +33,8 @@ public class KnowledgeBaseService {
     private final LocalEmbeddingService embeddingService;
     private final ChromaVectorStore chromaVectorStore;
     private final SemanticEmbeddingService semanticEmbeddingService;
+    private final Bm25IndexService bm25IndexService;
+    private final RerankerService rerankerService;
     private final Path persistDirectory;
     private final Path fallbackStorePath;
     private final ReentrantLock fallbackLock = new ReentrantLock();
@@ -42,12 +44,16 @@ public class KnowledgeBaseService {
             ObjectMapper objectMapper,
             LocalEmbeddingService embeddingService,
             ChromaVectorStore chromaVectorStore,
-            SemanticEmbeddingService semanticEmbeddingService
+            SemanticEmbeddingService semanticEmbeddingService,
+            Bm25IndexService bm25IndexService,
+            RerankerService rerankerService
     ) {
         this.objectMapper = objectMapper;
         this.embeddingService = embeddingService;
         this.chromaVectorStore = chromaVectorStore;
         this.semanticEmbeddingService = semanticEmbeddingService;
+        this.bm25IndexService = bm25IndexService;
+        this.rerankerService = rerankerService;
         this.persistDirectory = Path.of(properties.getVectorDbPath());
         this.fallbackStorePath = this.persistDirectory.resolve("bilibili_knowledge__fallback_store.json");
         try {
@@ -152,6 +158,10 @@ public class KnowledgeBaseService {
         }
         if (deletedCount > 0) {
             writeRecords(kept);
+            /* 同步删除 BM25 索引 */
+            if (where.containsKey("document_id")) {
+                bm25IndexService.removeByDocId(stringValue(where.get("document_id")));
+            }
         }
         return Map.of("deleted_count", deletedCount, "where", where);
     }
@@ -168,6 +178,7 @@ public class KnowledgeBaseService {
         }
         boolean existed = exists(documentId, null);
         delete(documentId, null);
+        bm25IndexService.removeByDocId(documentId);
         List<Map<String, Object>> records = loadRecords();
         List<List<Double>> embeddings = embeddingService.embedDocuments(chunks);
         for (int index = 0; index < chunks.size(); index++) {
@@ -188,6 +199,22 @@ public class KnowledgeBaseService {
             records.add(payload);
         }
         writeRecords(records);
+        /* 同步写入 BM25 索引 */
+        List<String> chunkIds = new ArrayList<>();
+        for (int i = 0; i < chunks.size(); i++) {
+            chunkIds.add(documentId + ":" + i);
+        }
+        List<Map<String, Object>> chunkMetas = new ArrayList<>();
+        for (int i = 0; i < chunks.size(); i++) {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            if (document.metadata() != null) {
+                meta.putAll(document.metadata());
+            }
+            meta.put("document_id", documentId);
+            meta.put("chunk_index", i);
+            chunkMetas.add(meta);
+        }
+        bm25IndexService.addDocuments(chunkIds, chunks, chunkMetas);
         return Map.of(
                 "status", existed ? "updated" : "ok",
                 "document_id", documentId,
@@ -201,6 +228,9 @@ public class KnowledgeBaseService {
             return Map.of("query", cleanQuery, "matches", List.of());
         }
         int size = Math.max(1, limit <= 0 ? DEFAULT_LIMIT : limit);
+        int fetchLimit = Math.max(size * 3, 12);
+
+        /* 向量检索 + 词汇重叠 */
         List<Double> queryVector = embeddingService.embedQuery(cleanQuery);
         List<Map<String, Object>> matches = new ArrayList<>();
         for (Map<String, Object> item : loadRecords()) {
@@ -219,13 +249,52 @@ public class KnowledgeBaseService {
             payload.put("score", distance);
             matches.add(payload);
         }
+
+        /* BM25 混合检索：将 BM25 分数作为额外信号融合 */
+        List<Map<String, Object>> bm25Results = bm25IndexService.search(cleanQuery, fetchLimit);
+        if (!bm25Results.isEmpty()) {
+            double maxBm25 = bm25Results.stream()
+                    .mapToDouble(r -> doubleValue(r.get("score")))
+                    .max().orElse(1.0);
+            for (Map<String, Object> bm25Item : bm25Results) {
+                String bm25Id = stringValue(bm25Item.get("id"));
+                double normalizedBm25 = maxBm25 > 0 ? doubleValue(bm25Item.get("score")) / maxBm25 : 0.0;
+                boolean merged = false;
+                for (Map<String, Object> existing : matches) {
+                    if (stringValue(existing.get("id")).equals(bm25Id) || stringValue(existing.get("id")).startsWith(bm25Id.split(":")[0])) {
+                        double currentScore = doubleValue(existing.get("score"));
+                        existing.put("score", Math.max(0.0, currentScore - normalizedBm25 * 0.15));
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("id", bm25Id.contains(":") ? bm25Id.split(":")[0] : bm25Id);
+                    payload.put("text", stringValue(bm25Item.get("text")));
+                    Object metaRaw = bm25Item.get("metadata");
+                    Map<String, Object> meta = metaRaw instanceof Map<?, ?> src ? new LinkedHashMap<>() : new LinkedHashMap<>();
+                    if (metaRaw instanceof Map<?, ?> src) {
+                        src.forEach((k, v) -> meta.put(String.valueOf(k), v));
+                    }
+                    payload.put("metadata", meta);
+                    payload.put("score", Math.max(0.0, 1.0 - normalizedBm25 * 0.5));
+                    matches.add(payload);
+                }
+            }
+        }
+
         matches.sort(Comparator
                 .comparingDouble((Map<String, Object> item) -> doubleValue(item.get("score")))
                 .thenComparing(item -> stringValue(item.get("id"))));
-        return Map.of(
-                "query", cleanQuery,
-                "matches", matches.subList(0, Math.min(size, matches.size()))
-        );
+
+        /* 折叠同文档多分块 */
+        List<Map<String, Object>> collapsed = collapseMatches(matches);
+        List<Map<String, Object>> candidates = collapsed.subList(0, Math.min(fetchLimit, collapsed.size()));
+
+        /* Reranker 精排 */
+        List<Map<String, Object>> reranked = rerankerService.rerank(cleanQuery, candidates, size);
+        return Map.of("query", cleanQuery, "matches", reranked);
     }
 
     public List<Map<String, Object>> collapseMatches(List<Map<String, Object>> rawMatches) {

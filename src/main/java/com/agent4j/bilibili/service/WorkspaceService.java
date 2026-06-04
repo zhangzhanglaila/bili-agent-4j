@@ -32,6 +32,8 @@ public class WorkspaceService {
     private final ReferenceVideoService referenceVideoService;
     private final LlmClientService llmClientService;
     private final LlmWorkspaceAgentService llmWorkspaceAgentService;
+    private final CacheService cacheService;
+    private final PartitionPlaybookService partitionPlaybookService;
 
     /**
      * 创建工作台服务并注入所需依赖
@@ -47,6 +49,8 @@ public class WorkspaceService {
      * @param referenceVideoService 参考视频服务
      * @param llmClientService LLM 客户端服务
      * @param llmWorkspaceAgentService 工作台 Agent 服务
+     * @param cacheService LLM 响应缓存服务
+     * @param partitionPlaybookService 分区内容手册服务
      */
     public WorkspaceService(
             AppProperties properties,
@@ -60,7 +64,9 @@ public class WorkspaceService {
             RuntimeLlmConfigService runtimeLlmConfigService,
             ReferenceVideoService referenceVideoService,
             LlmClientService llmClientService,
-            LlmWorkspaceAgentService llmWorkspaceAgentService
+            LlmWorkspaceAgentService llmWorkspaceAgentService,
+            CacheService cacheService,
+            PartitionPlaybookService partitionPlaybookService
     ) {
         this.properties = properties;
         this.topicService = topicService;
@@ -74,6 +80,8 @@ public class WorkspaceService {
         this.referenceVideoService = referenceVideoService;
         this.llmClientService = llmClientService;
         this.llmWorkspaceAgentService = llmWorkspaceAgentService;
+        this.cacheService = cacheService;
+        this.partitionPlaybookService = partitionPlaybookService;
     }
 
     /**
@@ -203,6 +211,22 @@ public class WorkspaceService {
      * @return 选题、文案和创作者画像结果
      */
     public Map<String, Object> moduleCreate(Map<String, Object> data) {
+        /* 缓存命中检查 */
+        String cacheKey = cacheService.creatorCacheKey(
+                stringValue(data.get("field")),
+                stringValue(data.get("direction")),
+                stringValue(data.get("idea")),
+                stringValue(data.get("partition"))
+        );
+        var cached = cacheService.creatorCache().get(cacheKey);
+        if (cached.isPresent()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> cachedPayload = (Map<String, Object>) cached.get();
+            Map<String, Object> result = new LinkedHashMap<>(cachedPayload);
+            result.put("cache_hit", true);
+            return result;
+        }
+
         if (llmClientService.available()) {
             try {
                 return llmWorkspaceAgentService.runModuleCreate(data);
@@ -234,6 +258,9 @@ public class WorkspaceService {
         payload.put("topic_result", topicResult);
         payload.put("copy_result", copyResult);
         payload.put("chosen_topic", chosenTopic);
+
+        /* 写入缓存 */
+        cacheService.creatorCache().set(cacheKey, payload);
         return payload;
     }
 
@@ -244,6 +271,18 @@ public class WorkspaceService {
      */
     public Map<String, Object> moduleAnalyze(Map<String, Object> data) {
         String url = stringValue(data.get("url"));
+
+        /* 缓存命中检查 */
+        String videoCacheKey = cacheService.videoCacheKey(url);
+        var videoCached = cacheService.videoCache().get(videoCacheKey);
+        if (videoCached.isPresent()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> cachedPayload = (Map<String, Object>) videoCached.get();
+            Map<String, Object> result = new LinkedHashMap<>(cachedPayload);
+            result.put("cache_hit", true);
+            return result;
+        }
+
         // Reuse the already resolved payload when it still matches the current link to avoid duplicate parsing.
         Map<String, Object> resolved = videoResolverService.isResolvedPayloadUsable(data.get("resolved"), url)
                 ? map(data.get("resolved"))
@@ -289,6 +328,17 @@ public class WorkspaceService {
             analysis = buildLowPerformanceAnalysis(resolved, performance, optimizeResult, topicResult);
         }
 
+        /* 高级分析：分区手册 + 标题组合 + 封面方案 + 标签策略 + 发布策略 + 爆款要素 */
+        List<Map<String, Object>> refVideos = referenceVideoService.buildReferenceVideosFromMarketSnapshot(
+                marketSnapshot,
+                stringValue(resolved.get("bv_id")),
+                referenceVideoService.buildReferenceQueryText(resolved, ""),
+                resolved
+        );
+        Map<String, Object> advancedAnalysis = partitionPlaybookService.buildDefaultAnalysisPayload(
+                resolved, performance, topicResult, optimizeResult, refVideos
+        );
+
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("resolved", resolved);
         payload.put("performance", performance);
@@ -296,12 +346,11 @@ public class WorkspaceService {
         payload.put("optimize_result", optimizeResult);
         payload.put("copy_result", copyResult);
         payload.put("analysis", analysis);
-        payload.put("reference_videos", referenceVideoService.buildReferenceVideosFromMarketSnapshot(
-                marketSnapshot,
-                stringValue(resolved.get("bv_id")),
-                referenceVideoService.buildReferenceQueryText(resolved, ""),
-                resolved
-        ));
+        payload.put("advanced_analysis", advancedAnalysis);
+        payload.put("reference_videos", refVideos);
+
+        /* 写入缓存 */
+        cacheService.videoCache().set(videoCacheKey, payload);
         return payload;
     }
 

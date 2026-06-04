@@ -21,7 +21,9 @@ class KnowledgeBaseServiceTest {
                 new com.agent4j.bilibili.vectorstore.ChromaVectorStore(properties, objectMapper);
         SemanticEmbeddingService semanticEmbeddingService =
                 new SemanticEmbeddingService(localEmbeddingService, properties, objectMapper);
-        KnowledgeBaseService service = new KnowledgeBaseService(properties, objectMapper, localEmbeddingService, chromaVectorStore, semanticEmbeddingService);
+        Bm25IndexService bm25IndexService = new Bm25IndexService();
+        RerankerService rerankerService = new RerankerService(localEmbeddingService);
+        KnowledgeBaseService service = new KnowledgeBaseService(properties, objectMapper, localEmbeddingService, chromaVectorStore, semanticEmbeddingService, bm25IndexService, rerankerService);
 
         Map<String, Object> result = service.addDocument(new KnowledgeBaseService.KnowledgeDocument(
                 "doc:ai-playbook",
