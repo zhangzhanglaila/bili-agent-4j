@@ -1,8 +1,22 @@
+# 构建产物与依赖缓存
 target/
 .m2/
+
+# IDE / 工具
 .idea/
-*.db
-*.log
+.claude/
+tools/__pycache__/
+__pycache__/
+*.pyc
+
+# 本地配置与密钥
 .env
 .env.example
-.claude/
+
+# 运行期数据与模型缓存（仅本地保留，不提交）
+*.db
+*.log
+vector_db/
+models/
+model_cache/
+docs/rusultShow/
