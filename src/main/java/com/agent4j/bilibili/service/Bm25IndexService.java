@@ -1,25 +1,24 @@
 package com.agent4j.bilibili.service;
 
+import com.agent4j.bilibili.util.TextTokenizer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.concurrent.locks.ReentrantLock;
 import org.springframework.stereotype.Service;
 
 /**
  * BM25 稀疏检索索引。
- * 使用中英文分词实现关键词级别的文档检索，与向量检索互补。
+ * 使用 jieba 中文分词 + 英文数字分词实现关键词级别的文档检索，与向量检索互补；
+ * 过滤停用词/单字，零分文档不进入候选集，支持元数据条件过滤。
  * 参数沿用经典 BM25 设定：k1=1.5, b=0.75。
  */
 @Service
 public class Bm25IndexService {
 
-    private static final Pattern TOKEN_PATTERN = Pattern.compile("[\\u4e00-\\u9fff]|[a-z0-9]+");
     private static final double K1 = 1.5;
     private static final double B = 0.75;
 
@@ -34,25 +33,70 @@ public class Bm25IndexService {
     private double avgdl;
 
     /**
-     * 对文本进行中英文分词。
-     * 中文按单字切分，英文按字母数字序列切分，全部转小写。
+     * 对文本进行中英文分词（jieba 分词，过滤单字与停用词）。
      *
      * @param text 原始文本
      * @return 分词列表
      */
     private List<String> tokenize(String text) {
-        List<String> tokens = new ArrayList<>();
-        if (text == null) {
-            return tokens;
+        return TextTokenizer.tokenize(text);
+    }
+
+    /**
+     * 搜索与查询最相关的文档（支持元数据条件过滤）。
+     *
+     * @param query          查询文本
+     * @param limit          返回数量上限
+     * @param metadataFilter 元数据过滤条件，可为 null
+     * @return 匹配结果列表，含 id/text/metadata/score
+     */
+    public List<Map<String, Object>> search(String query, int limit, Map<String, Object> metadataFilter) {
+        List<String> queryTokens = tokenize(query);
+        if (queryTokens.isEmpty()) {
+            return List.of();
         }
-        Matcher matcher = TOKEN_PATTERN.matcher(text.toLowerCase());
-        while (matcher.find()) {
-            String token = matcher.group().trim();
-            if (!token.isEmpty()) {
-                tokens.add(token);
+        lock.lock();
+        try {
+            List<Map<String, Object>> results = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                if (metadataFilter != null && !metadataFilter.isEmpty()
+                        && !matchesMetadata(docMetadatas.get(i), metadataFilter)) {
+                    continue;
+                }
+                double score = score(queryTokens, i);
+                if (score > 0) {
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("id", docIds.get(i));
+                    entry.put("text", docTexts.get(i));
+                    entry.put("metadata", docMetadatas.get(i));
+                    entry.put("score", score);
+                    results.add(entry);
+                }
+            }
+            results.sort(Comparator.comparingDouble(item -> -((Number) item.get("score")).doubleValue()));
+            return results.subList(0, Math.min(limit, results.size()));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 判断文档元数据是否满足过滤条件。
+     *
+     * @param metadata 文档元数据
+     * @param filter   过滤条件
+     * @return 是否匹配
+     */
+    private boolean matchesMetadata(Map<String, Object> metadata, Map<String, Object> filter) {
+        Map<String, Object> meta = metadata == null ? Map.of() : metadata;
+        for (Map.Entry<String, Object> entry : filter.entrySet()) {
+            String expected = entry.getValue() == null ? "" : String.valueOf(entry.getValue());
+            String actual = meta.get(entry.getKey()) == null ? "" : String.valueOf(meta.get(entry.getKey()));
+            if (!expected.equals(actual)) {
+                return false;
             }
         }
-        return tokens;
+        return true;
     }
 
     /**
@@ -98,29 +142,7 @@ public class Bm25IndexService {
      * @return 匹配结果列表，含 id/text/metadata/score
      */
     public List<Map<String, Object>> search(String query, int limit) {
-        List<String> queryTokens = tokenize(query);
-        if (queryTokens.isEmpty()) {
-            return List.of();
-        }
-        lock.lock();
-        try {
-            List<Map<String, Object>> results = new ArrayList<>();
-            for (int i = 0; i < n; i++) {
-                double score = score(queryTokens, i);
-                if (score > 0) {
-                    Map<String, Object> entry = new LinkedHashMap<>();
-                    entry.put("id", docIds.get(i));
-                    entry.put("text", docTexts.get(i));
-                    entry.put("metadata", docMetadatas.get(i));
-                    entry.put("score", score);
-                    results.add(entry);
-                }
-            }
-            results.sort(Comparator.comparingDouble(item -> -((Number) item.get("score")).doubleValue()));
-            return results.subList(0, Math.min(limit, results.size()));
-        } finally {
-            lock.unlock();
-        }
+        return search(query, limit, null);
     }
 
     /**
@@ -149,6 +171,7 @@ public class Bm25IndexService {
 
     /**
      * 移除指定文档 ID 的所有分块。
+     * 支持 chunk id 精确匹配、chunk id 前缀 {document_id}: 以及元数据 document_id 字段匹配。
      *
      * @param documentId 文档 ID
      * @return 移除的分块数量
@@ -156,15 +179,21 @@ public class Bm25IndexService {
     public int removeByDocId(String documentId) {
         lock.lock();
         try {
+            if (documentId == null || documentId.isEmpty()) {
+                return 0;
+            }
             List<Integer> keep = new ArrayList<>();
-            int removed = 0;
             for (int i = 0; i < docIds.size(); i++) {
-                if (!docIds.get(i).equals(documentId)) {
+                String did = docIds.get(i);
+                Map<String, Object> meta = docMetadatas.get(i) == null ? Map.of() : docMetadatas.get(i);
+                String metaDocId = meta.get("document_id") == null ? "" : String.valueOf(meta.get("document_id"));
+                boolean same = did != null && (did.equals(documentId) || did.startsWith(documentId + ":"))
+                        || metaDocId.equals(documentId);
+                if (!same) {
                     keep.add(i);
-                } else {
-                    removed++;
                 }
             }
+            int removed = docIds.size() - keep.size();
             if (removed > 0) {
                 rebuild(keep);
             }
@@ -223,8 +252,8 @@ public class Bm25IndexService {
         docFreqs.addAll(newFreqs);
         globalDf.clear();
         for (Map<String, Integer> freq : docFreqs) {
-            for (Map.Entry<String, Integer> entry : freq.entrySet()) {
-                globalDf.merge(entry.getKey(), entry.getValue(), Integer::sum);
+            for (String term : freq.keySet()) {
+                globalDf.merge(term, 1, Integer::sum);
             }
         }
         n = docIds.size();

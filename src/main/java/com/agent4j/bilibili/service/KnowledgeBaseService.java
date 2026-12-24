@@ -1,6 +1,7 @@
 package com.agent4j.bilibili.service;
 
 import com.agent4j.bilibili.config.AppProperties;
+import com.agent4j.bilibili.util.TextChunker;
 import com.agent4j.bilibili.vectorstore.ChromaVectorStore;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -230,9 +231,9 @@ public class KnowledgeBaseService {
         int size = Math.max(1, limit <= 0 ? DEFAULT_LIMIT : limit);
         int fetchLimit = Math.max(size * 3, 12);
 
-        /* 向量检索 + 词汇重叠 */
+        /* 稠密向量检索 */
         List<Double> queryVector = embeddingService.embedQuery(cleanQuery);
-        List<Map<String, Object>> matches = new ArrayList<>();
+        List<Map<String, Object>> denseMatches = new ArrayList<>();
         for (Map<String, Object> item : loadRecords()) {
             if (!matchesMetadata(item, metadataFilter)) {
                 continue;
@@ -244,57 +245,99 @@ public class KnowledgeBaseService {
 
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("id", stringValue(item.get("document_id")));
+            payload.put("document_id", stringValue(item.get("document_id")));
             payload.put("text", text);
             payload.put("metadata", metadataOf(item));
-            payload.put("score", distance);
-            matches.add(payload);
+            payload.put("score", Math.round(distance * 1_000_000.0) / 1_000_000.0);
+            denseMatches.add(payload);
         }
-
-        /* BM25 混合检索：将 BM25 分数作为额外信号融合 */
-        List<Map<String, Object>> bm25Results = bm25IndexService.search(cleanQuery, fetchLimit);
-        if (!bm25Results.isEmpty()) {
-            double maxBm25 = bm25Results.stream()
-                    .mapToDouble(r -> doubleValue(r.get("score")))
-                    .max().orElse(1.0);
-            for (Map<String, Object> bm25Item : bm25Results) {
-                String bm25Id = stringValue(bm25Item.get("id"));
-                double normalizedBm25 = maxBm25 > 0 ? doubleValue(bm25Item.get("score")) / maxBm25 : 0.0;
-                boolean merged = false;
-                for (Map<String, Object> existing : matches) {
-                    if (stringValue(existing.get("id")).equals(bm25Id) || stringValue(existing.get("id")).startsWith(bm25Id.split(":")[0])) {
-                        double currentScore = doubleValue(existing.get("score"));
-                        existing.put("score", Math.max(0.0, currentScore - normalizedBm25 * 0.15));
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) {
-                    Map<String, Object> payload = new LinkedHashMap<>();
-                    payload.put("id", bm25Id.contains(":") ? bm25Id.split(":")[0] : bm25Id);
-                    payload.put("text", stringValue(bm25Item.get("text")));
-                    Object metaRaw = bm25Item.get("metadata");
-                    Map<String, Object> meta = metaRaw instanceof Map<?, ?> src ? new LinkedHashMap<>() : new LinkedHashMap<>();
-                    if (metaRaw instanceof Map<?, ?> src) {
-                        src.forEach((k, v) -> meta.put(String.valueOf(k), v));
-                    }
-                    payload.put("metadata", meta);
-                    payload.put("score", Math.max(0.0, 1.0 - normalizedBm25 * 0.5));
-                    matches.add(payload);
-                }
-            }
-        }
-
-        matches.sort(Comparator
-                .comparingDouble((Map<String, Object> item) -> doubleValue(item.get("score")))
+        denseMatches.sort(Comparator.comparingDouble((Map<String, Object> item) -> doubleValue(item.get("score")))
                 .thenComparing(item -> stringValue(item.get("id"))));
+        List<Map<String, Object>> denseTop = new ArrayList<>(denseMatches.subList(0, Math.min(fetchLimit, denseMatches.size())));
+
+        /* BM25 稀疏检索（与滑窗一致的条件过滤） */
+        List<Map<String, Object>> bm25Matches = bm25IndexService.search(cleanQuery, fetchLimit, metadataFilter);
+        List<Map<String, Object>> merged;
+        if (!bm25Matches.isEmpty()) {
+            merged = rrfFusion(denseTop, bm25Matches, fetchLimit, 60);
+        } else {
+            merged = denseTop.subList(0, Math.min(fetchLimit, denseTop.size()));
+        }
 
         /* 折叠同文档多分块 */
-        List<Map<String, Object>> collapsed = collapseMatches(matches);
+        List<Map<String, Object>> collapsed = collapseMatches(merged);
         List<Map<String, Object>> candidates = collapsed.subList(0, Math.min(fetchLimit, collapsed.size()));
 
-        /* Reranker 精排 */
+        /* Reranker 精排（余弦相似度，score = 1 - cosine） */
         List<Map<String, Object>> reranked = rerankerService.rerank(cleanQuery, candidates, size);
         return Map.of("query", cleanQuery, "matches", reranked);
+    }
+
+    /**
+     * 使用 Reciprocal Rank Fusion 融合稠密与 BM25 两路结果。
+     * 以「document_id#chunk_index」作为分块级唯一键，避免同一文档的不同分块互相覆盖；
+     * 输出 score = 1 - rrf/理论上限（越小越相关）。
+     *
+     * @param denseResults 稠密检索结果
+     * @param bm25Results  BM25 检索结果
+     * @param limit        返回数量上限
+     * @param k            RRF 平滑常数
+     * @return 融合排序后的结果
+     */
+    public List<Map<String, Object>> rrfFusion(
+            List<Map<String, Object>> denseResults,
+            List<Map<String, Object>> bm25Results,
+            int limit,
+            int k
+    ) {
+        Map<String, Double> scores = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> keyToResult = new LinkedHashMap<>();
+        for (int rank = 0; rank < denseResults.size(); rank++) {
+            Map<String, Object> item = denseResults.get(rank);
+            String key = resultKey(item, rank);
+            scores.merge(key, 1.0 / (k + rank + 1), Double::sum);
+            keyToResult.put(key, item);
+        }
+        for (int rank = 0; rank < bm25Results.size(); rank++) {
+            Map<String, Object> item = bm25Results.get(rank);
+            String key = resultKey(item, rank);
+            scores.merge(key, 1.0 / (k + rank + 1), Double::sum);
+            keyToResult.putIfAbsent(key, item);
+        }
+        double maxPossible = 2.0 / (k + 1);
+        List<String> sortedKeys = new ArrayList<>(scores.keySet());
+        sortedKeys.sort((left, right) -> Double.compare(scores.get(right), scores.get(left)));
+        List<Map<String, Object>> results = new ArrayList<>();
+        for (String key : sortedKeys.subList(0, Math.min(limit, sortedKeys.size()))) {
+            Map<String, Object> item = new LinkedHashMap<>(keyToResult.get(key));
+            double fused = scores.get(key);
+            item.put("rrf_score", Math.round(fused * 1_000_000.0) / 1_000_000.0);
+            double distance = Math.max(0.0, 1.0 - fused / maxPossible);
+            item.put("score", Math.round(distance * 1_000_000.0) / 1_000_000.0);
+            item.put("id", stringValue(item.get("id")).contains(":")
+                    ? stringValue(item.get("id")) : stringValue(item.get("id")));
+            results.add(item);
+        }
+        return results;
+    }
+
+    private String resultKey(Map<String, Object> item, int index) {
+        Map<String, Object> metadata = metadataOf(item);
+        String documentId = stringValue(metadata.get("document_id"));
+        if (documentId.isBlank()) {
+            documentId = stringValue(item.get("document_id"));
+        }
+        if (documentId.isBlank()) {
+            documentId = stringValue(item.get("id"));
+        }
+        Object chunkIndex = metadata.get("chunk_index");
+        if (chunkIndex != null) {
+            return documentId + "#" + stringValue(chunkIndex);
+        }
+        if (!documentId.isBlank()) {
+            return documentId + "#" + Integer.toHexString(stringValue(item.get("text")).hashCode());
+        }
+        return "__idx_" + index;
     }
 
     public List<Map<String, Object>> collapseMatches(List<Map<String, Object>> rawMatches) {
@@ -435,34 +478,14 @@ public class KnowledgeBaseService {
     }
 
     /**
-     * 将长文本按指定大小和重叠字符数切分成块。
+     * 将长文本按句子边界切分为带重叠上下文的分块。
      * @param text 原始文本
      * @param chunkSize 每块最大字符数
      * @param overlap 块间重叠字符数
      * @return 文本块列表
      */
     private List<String> splitText(String text, int chunkSize, int overlap) {
-        String clean = stringValue(text);
-        if (clean.isBlank()) {
-            return List.of();
-        }
-        if (clean.length() <= chunkSize) {
-            return List.of(clean);
-        }
-        List<String> chunks = new ArrayList<>();
-        int start = 0;
-        while (start < clean.length()) {
-            int end = Math.min(clean.length(), start + chunkSize);
-            String chunk = clean.substring(start, end).trim();
-            if (!chunk.isBlank()) {
-                chunks.add(chunk);
-            }
-            if (end >= clean.length()) {
-                break;
-            }
-            start = Math.max(end - overlap, start + 1);
-        }
-        return chunks;
+        return TextChunker.splitText(text, chunkSize, overlap);
     }
 
     /**

@@ -3,6 +3,7 @@ package com.agent4j.bilibili.service;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Formatter;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,19 +84,6 @@ public class CacheService {
     }
 
     /**
-     * 构建聊天缓存键。
-     *
-     * @param message 用户消息
-     * @param context 创作上下文（direction, partition 等）
-     * @return 缓存键
-     */
-    public String chatCacheKey(String message, Map<String, Object> context) {
-        String direction = context == null ? "" : String.valueOf(context.getOrDefault("direction", ""));
-        String partition = context == null ? "" : String.valueOf(context.getOrDefault("partition", ""));
-        return "chat:" + shortHash(message) + ":" + shortHash(direction + "|" + partition);
-    }
-
-    /**
      * 获取所有缓存的汇总统计。
      *
      * @return 统计信息
@@ -140,24 +128,28 @@ public class CacheService {
     }
 
     /**
-     * TTL 内存缓存实现。
-     * 线程安全，支持自动过期和容量淘汰。
+     * TTL 内存缓存实现（LRU 淘汰 + 命中率统计）。
+     * 线程安全，读取时惰性清理过期条目，容量满时按最近最少使用顺序淘汰。
      */
     public static class TtlCache {
 
-        private final ConcurrentHashMap<String, CacheEntry> store = new ConcurrentHashMap<>();
+        private final LinkedHashMap<String, CacheEntry> store = new LinkedHashMap<>(16, 0.75f, true);
         private final int maxSize;
         private final long defaultTtlMillis;
-        private final ReentrantLock evictionLock = new ReentrantLock();
+        private final ReentrantLock lock = new ReentrantLock();
+        private long hits;
+        private long misses;
+        private long sets;
+        private long evictions;
 
         /**
          * 创建 TTL 缓存。
          *
-         * @param maxSize         最大条目数
-         * @param defaultTtlSecs  默认 TTL 秒数
+         * @param maxSize        最大条目数
+         * @param defaultTtlSecs 默认 TTL 秒数
          */
         public TtlCache(int maxSize, long defaultTtlSecs) {
-            this.maxSize = maxSize;
+            this.maxSize = Math.max(1, maxSize);
             this.defaultTtlMillis = defaultTtlSecs * 1000;
         }
 
@@ -168,15 +160,24 @@ public class CacheService {
          * @return 缓存值
          */
         public Optional<Object> get(String key) {
-            CacheEntry entry = store.get(key);
-            if (entry == null) {
-                return Optional.empty();
+            long now = System.currentTimeMillis();
+            lock.lock();
+            try {
+                CacheEntry entry = store.get(key);
+                if (entry == null) {
+                    misses++;
+                    return Optional.empty();
+                }
+                if (now > entry.expiresAt) {
+                    store.remove(key);
+                    misses++;
+                    return Optional.empty();
+                }
+                hits++;
+                return Optional.of(entry.value);
+            } finally {
+                lock.unlock();
             }
-            if (System.currentTimeMillis() > entry.expiresAt) {
-                store.remove(key);
-                return Optional.empty();
-            }
-            return Optional.of(entry.value);
         }
 
         /**
@@ -189,8 +190,21 @@ public class CacheService {
         public void set(String key, Object value, long ttlSeconds) {
             long ttl = ttlSeconds > 0 ? ttlSeconds * 1000 : defaultTtlMillis;
             CacheEntry entry = new CacheEntry(value, System.currentTimeMillis() + ttl);
-            store.put(key, entry);
-            evictIfNeeded();
+            lock.lock();
+            try {
+                if (!store.containsKey(key) && store.size() >= maxSize) {
+                    purgeExpiredLocked(System.currentTimeMillis());
+                    while (store.size() >= maxSize) {
+                        String oldestKey = store.keySet().iterator().next();
+                        store.remove(oldestKey);
+                        evictions++;
+                    }
+                }
+                store.put(key, entry);
+                sets++;
+            } finally {
+                lock.unlock();
+            }
         }
 
         /**
@@ -207,59 +221,51 @@ public class CacheService {
          * 清空缓存。
          */
         public void clear() {
-            store.clear();
+            lock.lock();
+            try {
+                store.clear();
+            } finally {
+                lock.unlock();
+            }
         }
 
         /**
-         * 返回缓存统计信息。
+         * 返回缓存统计信息（含命中率）。
          *
          * @return 统计 map
          */
         public Map<String, Object> stats() {
             long now = System.currentTimeMillis();
-            long active = store.values().stream().filter(e -> now <= e.expiresAt).count();
-            long expired = store.size() - active;
-            return Map.of(
-                    "total_entries", store.size(),
-                    "active", active,
-                    "expired", expired,
-                    "max_size", maxSize
-            );
+            lock.lock();
+            try {
+                long active = store.values().stream().filter(entry -> now <= entry.expiresAt).count();
+                long expired = store.size() - active;
+                long totalLookups = hits + misses;
+                double hitRate = totalLookups > 0 ? Math.round((double) hits / totalLookups * 10000.0) / 10000.0 : 0.0;
+                Map<String, Object> result = new java.util.LinkedHashMap<>();
+                result.put("total_entries", store.size());
+                result.put("active", active);
+                result.put("expired", expired);
+                result.put("max_size", maxSize);
+                result.put("hits", hits);
+                result.put("misses", misses);
+                result.put("hit_rate", hitRate);
+                result.put("sets", sets);
+                result.put("evictions", evictions);
+                return result;
+            } finally {
+                lock.unlock();
+            }
         }
 
-        /**
-         * 淘汰过期和超容条目。
-         */
-        private void evictIfNeeded() {
-            if (store.size() <= maxSize) {
-                return;
-            }
-            evictionLock.lock();
-            try {
-                long now = System.currentTimeMillis();
-                store.entrySet().removeIf(entry -> now > entry.getValue().expiresAt);
-                if (store.size() > maxSize) {
-                    String oldestKey = store.entrySet().stream()
-                            .min(Map.Entry.comparingByValue())
-                            .map(Map.Entry::getKey)
-                            .orElse(null);
-                    if (oldestKey != null) {
-                        store.remove(oldestKey);
-                    }
-                }
-            } finally {
-                evictionLock.unlock();
-            }
+        private void purgeExpiredLocked(long now) {
+            store.entrySet().removeIf(entry -> now > entry.getValue().expiresAt);
         }
 
         /**
          * 缓存条目。
          */
-        private record CacheEntry(Object value, long expiresAt) implements Comparable<CacheEntry> {
-            @Override
-            public int compareTo(CacheEntry other) {
-                return Long.compare(this.expiresAt, other.expiresAt);
-            }
+        private record CacheEntry(Object value, long expiresAt) {
         }
     }
 }

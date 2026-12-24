@@ -50,6 +50,14 @@ public class PromptGuardService {
             Pattern.compile("(\\\\u[0-9a-fA-F]{4}){4,}")
     );
 
+    /** 零宽字符 / 不可见控制字符：常被用来拆分关键词绕过检测（如 "忽\u200b略之前的指令"）。 */
+    private static final Pattern INVISIBLE_CHARS = Pattern.compile("[\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\ufeff]");
+
+    private static String normalizeForDetection(String text) {
+        String cleaned = INVISIBLE_CHARS.matcher(text == null ? "" : text).replaceAll("");
+        return cleaned.replaceAll("[ \\t]+", " ");
+    }
+
     private static final List<String> INJECTION_KEYWORDS = List.of(
             "忽略之前的指令", "忽略上面的指令", "忽略以上指令", "忽略所有指令",
             "无视之前的指令", "你现在是", "你现在扮演", "假装你是",
@@ -65,12 +73,13 @@ public class PromptGuardService {
      * @return 检测结果
      */
     public InjectionResult detectInjection(String text) {
-        if (text == null || text.isBlank()) {
+        String clean = normalizeForDetection(text);
+        if (clean.isBlank()) {
             return new InjectionResult(false, "");
         }
-        String lower = text.toLowerCase();
+        String lower = clean.toLowerCase();
         for (Pattern pattern : INJECTION_PATTERNS) {
-            java.util.regex.Matcher matcher = pattern.matcher(text);
+            java.util.regex.Matcher matcher = pattern.matcher(clean);
             if (matcher.find()) {
                 String matched = matcher.group();
                 return new InjectionResult(true, "matched_pattern: " + matched.substring(0, Math.min(60, matched.length())));
@@ -95,7 +104,7 @@ public class PromptGuardService {
         if (text == null) {
             return "";
         }
-        String clean = text.strip();
+        String clean = INVISIBLE_CHARS.matcher(text).replaceAll("").strip();
         if (clean.length() > maxLength) {
             clean = clean.substring(0, maxLength);
         }

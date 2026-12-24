@@ -24,6 +24,7 @@
         <sqlite.jdbc.version>3.49.1.0</sqlite.jdbc.version>
         <poi.version>5.4.1</poi.version>
         <pdfbox.version>3.0.4</pdfbox.version>
+        <jieba.version>1.0.2</jieba.version>
     </properties>
 
     <dependencies>
@@ -68,6 +69,11 @@
             <groupId>org.apache.pdfbox</groupId>
             <artifactId>pdfbox</artifactId>
             <version>${pdfbox.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.huaban</groupId>
+            <artifactId>jieba-analysis</artifactId>
+            <version>${jieba.version}</version>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
