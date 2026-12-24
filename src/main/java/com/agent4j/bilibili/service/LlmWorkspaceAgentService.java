@@ -1,13 +1,19 @@
 package com.agent4j.bilibili.service;
 
 import com.agent4j.bilibili.config.AppProperties;
+import com.agent4j.bilibili.model.CopywritingResult;
+import com.agent4j.bilibili.model.TopicIdea;
 import com.agent4j.bilibili.util.JsonUtils;
+import com.agent4j.bilibili.util.TextUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -28,6 +34,10 @@ public class LlmWorkspaceAgentService {
     private final LongTermMemoryService longTermMemoryService;
     private final SearchToolService searchToolService;
     private final CodeInterpreterService codeInterpreterService;
+    private final VideoDiagnosisService videoDiagnosisService;
+    private final PartitionPlaybookService partitionPlaybookService;
+    private final OptimizationService optimizationService;
+    private final ReferenceVideoService referenceVideoService;
     private final ExecutorService memoryExecutor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "llm-workspace-memory");
         thread.setDaemon(true);
@@ -54,7 +64,11 @@ public class LlmWorkspaceAgentService {
             KnowledgeBaseService knowledgeBaseService,
             LongTermMemoryService longTermMemoryService,
             SearchToolService searchToolService,
-            CodeInterpreterService codeInterpreterService
+            CodeInterpreterService codeInterpreterService,
+            VideoDiagnosisService videoDiagnosisService,
+            PartitionPlaybookService partitionPlaybookService,
+            OptimizationService optimizationService,
+            ReferenceVideoService referenceVideoService
     ) {
         this.llmClientService = llmClientService;
         this.objectMapper = objectMapper;
@@ -65,6 +79,10 @@ public class LlmWorkspaceAgentService {
         this.longTermMemoryService = longTermMemoryService;
         this.searchToolService = searchToolService;
         this.codeInterpreterService = codeInterpreterService;
+        this.videoDiagnosisService = videoDiagnosisService;
+        this.partitionPlaybookService = partitionPlaybookService;
+        this.optimizationService = optimizationService;
+        this.referenceVideoService = referenceVideoService;
     }
 
     public Map<String, Object> runModuleCreate(Map<String, Object> data) {
@@ -98,27 +116,59 @@ public class LlmWorkspaceAgentService {
                 true
         );
         result.putIfAbsent("runtime_mode", "llm_agent");
-        return result;
+        return finalizeModuleCreateResult(result, data);
+    }
+
+    /**
+     * 规范化内容创作结果：对 copy_result 做标题过滤与基于当前选题的最小兜底。
+     *
+     * @param result Agent/LLM 返回的原始结果
+     * @param data   原始用户输入
+     * @return 规范化后的结果
+     */
+    public Map<String, Object> finalizeModuleCreateResult(Map<String, Object> result, Map<String, Object> data) {
+        Map<String, Object> payload = result == null ? new LinkedHashMap<>() : new LinkedHashMap<>(result);
+        String style = stringValue(data == null ? null : data.getOrDefault("style", "干货"));
+        if (style.isBlank()) {
+            style = "干货";
+        }
+        String copyTopic = stringValue(payload.get("chosen_topic"));
+        if (copyTopic.isBlank()) {
+            copyTopic = stringValue(payload.get("seed_topic"));
+        }
+        if (copyTopic.isBlank()) {
+            String field = stringValue(data == null ? null : data.get("field"));
+            String direction = stringValue(data == null ? null : data.get("direction"));
+            String idea = stringValue(data == null ? null : data.get("idea"));
+            copyTopic = (field + direction + idea).trim();
+        }
+        Map<String, Object> copyResult = payload.get("copy_result") instanceof Map<?, ?> map ? map(map) : new LinkedHashMap<>();
+        payload.put("copy_result", normalizeCopyResultPayload(copyResult, copyTopic, style));
+        return payload;
     }
 
     public Map<String, Object> runModuleAnalyze(Map<String, Object> data, Map<String, Object> resolved, Map<String, Object> marketSnapshot) {
+        Map<String, Object> baselinePerformance = videoDiagnosisService.classifyVideoPerformance(resolved, marketSnapshot);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("url", stringValue(data.get("url")));
+        payload.put("parsed_video", resolved);
+        payload.put("market_snapshot", marketSnapshot);
+        payload.put("baseline_performance", baselinePerformance);
+        payload.put("memory_user_id", "web_module_analyze");
         Map<String, Object> result = runStructured(
                 "module_analyze",
-                "基于后端已经解析出的当前视频真实信息和完整市场样本，结合知识库检索、热点榜单、联网搜索、代码解释器与长期记忆按需补充信息，判断它更接近爆款还是低表现，并输出完整结构化分析。",
-                Map.of(
-                        "url", stringValue(data.get("url")),
-                        "parsed_video", resolved,
-                        "market_snapshot", marketSnapshot,
-                        "memory_user_id", "web_module_analyze"
-                ),
+                "基于后端已经解析出的当前视频真实信息和完整市场样本，结合知识库检索、热点榜单、联网搜索、代码解释器与长期记忆按需补充信息，判断它更接近爆款还是低表现，并输出完整结构化分析。"
+                        + "reasons 必须引用规则基线诊断 metrics 中的真实数字与同方向对标中位数，不要编造数据；"
+                        + "优化建议必须对应规则基线 improvement_actions 中的具体短板。",
+                payload,
                 """
                         返回一个 JSON 对象，字段必须包含：
                         - resolved: 对象
-                        - performance: 对象
-                        - topic_result: 对象
-                        - optimize_result: 对象
-                        - copy_result: 对象或 null
-                        - analysis: 对象
+                        - performance: 对象（label, is_hot, score, reasons, summary）
+                        - topic_result: 对象（ideas 数组，每项含 topic, reason, video_type, keywords）
+                        - optimize_result: 对象（diagnosis, optimized_titles(2个), cover_suggestion, content_suggestions）
+                        - copy_result: 对象或 null（is_hot=true 时返回 null）
+                        - analysis: 对象（analysis_points, benchmark_analysis, remake_script_structure, advanced_title_sets, cover_plan, tag_strategy, publish_strategy, reusable_hit_points；is_hot 时 followup_topics，否则 next_topics/title_suggestions/cover_suggestion/content_suggestions）
                         """,
                 List.of("retrieval", "hot_board_snapshot", "web_search", "code_interpreter"),
                 List.of(),
@@ -128,9 +178,289 @@ public class LlmWorkspaceAgentService {
                 true,
                 true
         );
-        result.put("resolved", resolved);
-        result.putIfAbsent("runtime_mode", "llm_agent");
+        return finalizeModuleAnalyzeResult(result, resolved, marketSnapshot);
+    }
+
+    /**
+     * 规范化模块分析结果：以同方向对标基线校准 performance，用真实对标数据补全 analysis，
+     * 并从市场快照与工具观察中整理参考视频列表。
+     *
+     * @param result          Agent/LLM 返回的原始结果
+     * @param resolved        当前视频解析结果
+     * @param marketSnapshot  市场样本快照
+     * @return 规范化后的完整结果
+     */
+    public Map<String, Object> finalizeModuleAnalyzeResult(
+            Map<String, Object> result,
+            Map<String, Object> resolved,
+            Map<String, Object> marketSnapshot
+    ) {
+        Map<String, Object> payload = result == null ? new LinkedHashMap<>() : new LinkedHashMap<>(result);
+        payload.put("resolved", resolved);
+        Map<String, Object> performance = videoDiagnosisService.normalizeModulePerformancePayload(
+                payload.get("performance"),
+                resolved,
+                marketSnapshot
+        );
+        payload.put("performance", performance);
+        Map<String, Object> topicResult = payload.get("topic_result") instanceof Map<?, ?> topicMap
+                ? map(topicMap) : new LinkedHashMap<>();
+        if (!(topicResult.get("ideas") instanceof List<?>)) {
+            topicResult.put("ideas", new ArrayList<>());
+        }
+        payload.put("topic_result", topicResult);
+
+        String referenceQuery = referenceVideoService.buildReferenceQueryText(resolved, "");
+        List<Map<String, Object>> toolObservations = new ArrayList<>();
+        if (payload.get("tool_observations") instanceof List<?> observations) {
+            for (Object item : observations) {
+                if (item instanceof Map<?, ?> map) {
+                    toolObservations.add(map(map));
+                }
+            }
+        }
+        List<Map<String, Object>> marketReferenceVideos = referenceVideoService.buildReferenceVideosFromMarketSnapshot(
+                marketSnapshot,
+                stringValue(resolved.get("bv_id")),
+                referenceQuery,
+                resolved
+        );
+        List<Map<String, Object>> observationReferenceVideos = referenceVideoService.extractReferenceLinksFromToolObservations(
+                toolObservations,
+                stringValue(resolved.get("bv_id")),
+                referenceQuery,
+                resolved
+        );
+        List<Map<String, Object>> referenceVideos = mergeReferenceVideos(observationReferenceVideos, marketReferenceVideos);
+
+        Map<String, Object> optimizeResult = payload.get("optimize_result") instanceof Map<?, ?> optMap
+                ? map(optMap) : new LinkedHashMap<>();
+        if (optimizeResult.isEmpty()) {
+            List<String> optimizeTexts = normalizeTextList(payload.get("optimize_result"));
+            if (!optimizeTexts.isEmpty()) {
+                optimizeResult.put("diagnosis", optimizeTexts.get(0));
+                optimizeResult.put("content_suggestions", new ArrayList<>(optimizeTexts.subList(1, optimizeTexts.size())));
+            }
+        }
+        if (optimizeResult.isEmpty()) {
+            optimizeResult = new LinkedHashMap<>(optimizationService.buildRuleOptimizationPayload(
+                    resolved,
+                    performance,
+                    topicResult.get("ideas") instanceof List<?> ideas ? ideas : List.of()
+            ));
+        }
+
+        Map<String, Object> analysis = partitionPlaybookService.normalizeModuleAnalysisPayload(
+                payload,
+                resolved,
+                performance,
+                topicResult,
+                optimizeResult,
+                referenceVideos
+        );
+        String diagnosisText = stringValue(optimizeResult.get("diagnosis"));
+        if (diagnosisText.isBlank()) {
+            optimizeResult.put("diagnosis", stringValue(performance.get("summary")));
+        }
+        optimizeResult.put("optimized_titles", TextUtils.mergeTextLists(2,
+                optimizeResult.get("optimized_titles"), analysis.get("title_suggestions")));
+        String coverSuggestion = stringValue(optimizeResult.get("cover_suggestion"));
+        if (coverSuggestion.isBlank()) {
+            optimizeResult.put("cover_suggestion", stringValue(analysis.get("cover_suggestion")));
+        }
+        optimizeResult.put("content_suggestions", TextUtils.mergeTextLists(5,
+                optimizeResult.get("content_suggestions"), analysis.get("content_suggestions")));
+        payload.put("optimize_result", optimizeResult);
+        payload.put("analysis", analysis);
+
+        boolean isHot = Boolean.TRUE.equals(performance.get("is_hot"));
+        if (isHot) {
+            payload.put("copy_result", null);
+        } else {
+            Map<String, Object> copyResult = payload.get("copy_result") instanceof Map<?, ?> copyMap
+                    ? map(copyMap) : new LinkedHashMap<>();
+            String copyTopic = stringValue(copyResult.get("topic"));
+            if (copyTopic.isBlank()) {
+                copyTopic = resolveCopyTopic(topicResult, resolved);
+            }
+            payload.put("copy_result", normalizeCopyResultPayload(copyResult, copyTopic, stringValue(resolved.getOrDefault("style", "干货"))));
+        }
+        payload.put("reference_videos", referenceVideos);
+        payload.put("reference_videos_notice", partitionPlaybookService.buildReferenceVideosNotice(referenceVideos, marketSnapshot));
+        payload.putIfAbsent("runtime_mode", "llm_agent");
+        return payload;
+    }
+
+    /**
+     * 合并多来源参考视频并按 bvid / url 去重，保留更完整的指标字段。
+     *
+     * @param primary   优先来源的参考视频
+     * @param secondary 补充来源的参考视频
+     * @return 去重后的参考视频列表（最多 6 条）
+     */
+    private List<Map<String, Object>> mergeReferenceVideos(List<Map<String, Object>> primary, List<Map<String, Object>> secondary) {
+        List<Map<String, Object>> merged = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        List<Map<String, Object>> all = new ArrayList<>();
+        all.addAll(primary == null ? List.of() : primary);
+        all.addAll(secondary == null ? List.of() : secondary);
+        for (Map<String, Object> item : all) {
+            String url = stringValue(item.get("url")).trim();
+            String bvid = stringValue(item.get("bvid")).trim().toLowerCase(Locale.ROOT);
+            if (url.isBlank() && bvid.isBlank()) {
+                continue;
+            }
+            List<String> keys = new ArrayList<>();
+            if (!bvid.isEmpty()) keys.add("bvid:" + bvid);
+            if (!url.isEmpty()) keys.add("url:" + url);
+            if (keys.stream().anyMatch(seen::contains)) {
+                continue;
+            }
+            seen.addAll(keys);
+            merged.add(item);
+            if (merged.size() >= 6) {
+                break;
+            }
+        }
+        return merged;
+    }
+
+    private String resolveCopyTopic(Map<String, Object> topicResult, Map<String, Object> resolved) {
+        if (topicResult != null && topicResult.get("ideas") instanceof List<?> ideas) {
+            for (Object item : ideas) {
+                if (item instanceof Map<?, ?> idea) {
+                    String topic = TextUtils.cleanCopyText(stringValue(idea.get("topic")));
+                    if (!topic.isBlank()) {
+                        return topic;
+                    }
+                } else if (item instanceof TopicIdea idea) {
+                    String topic = TextUtils.cleanCopyText(stringValue(idea.getTopic()));
+                    if (!topic.isBlank()) {
+                        return topic;
+                    }
+                }
+            }
+        }
+        String topic = TextUtils.cleanCopyText(stringValue(resolved.get("topic")));
+        if (!topic.isBlank()) {
+            return topic;
+        }
+        String title = TextUtils.cleanCopyText(stringValue(resolved.get("title")));
+        return title.isBlank() ? "视频优化" : title;
+    }
+
+    /**
+     * 规范化 copy_result：标题过滤劣质模板、脚本不足 4 段时用基于当前选题的最小结构兜底。
+     *
+     * @param copyResult 原始文案结果
+     * @param topic      文案主题
+     * @param style      文案风格
+     * @return 规范化后的文案结果
+     */
+    public Map<String, Object> normalizeCopyResultPayload(Map<String, Object> copyResult, String topic, String style) {
+        String cleanTopic = TextUtils.cleanCopyText(topic);
+        if (cleanTopic.isBlank()) {
+            cleanTopic = "B站内容策划";
+        }
+        String cleanStyle = TextUtils.cleanCopyText(style);
+        if (cleanStyle.isBlank()) {
+            cleanStyle = "干货";
+        }
+        List<String> fallbackTitles = new ArrayList<>();
+        fallbackTitles.add(cleanTopic);
+        fallbackTitles.add(cleanTopic.endsWith("记录") ? cleanTopic + "的细节拆解" : cleanTopic + "：完整过程记录");
+        fallbackTitles.add(cleanTopic + "：这次把关键细节都拍下来了");
+        List<Map<String, String>> fallbackScript = List.of(
+                CopywritingResult.scriptItem("开头钩子", "0-8 秒", "先用一句话点明" + cleanTopic + "里最值得看的结果或反差。"),
+                CopywritingResult.scriptItem("核心内容 1", "8-30 秒", "交代" + cleanTopic + "最关键的场景和对象。"),
+                CopywritingResult.scriptItem("核心内容 2", "30-60 秒", "补充" + cleanTopic + "的细节、对比或变化。"),
+                CopywritingResult.scriptItem("结尾互动", "60-75 秒", "结尾留一个和" + cleanTopic + "有关的低门槛问题。")
+        );
+        List<String> fallbackTags = new ArrayList<>();
+        for (String tag : List.of(cleanTopic, cleanStyle, "B站创作")) {
+            if (tag.length() >= 2 && !fallbackTags.contains(tag)) {
+                fallbackTags.add(tag);
+            }
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("topic", TextUtils.cleanCopyText(stringValue(copyResult.get("topic"))).isBlank()
+                ? cleanTopic : TextUtils.cleanCopyText(stringValue(copyResult.get("topic"))));
+        result.put("style", TextUtils.cleanCopyText(stringValue(copyResult.get("style"))).isBlank()
+                ? cleanStyle : TextUtils.cleanCopyText(stringValue(copyResult.get("style"))));
+
+        List<String> titles = new ArrayList<>();
+        for (String raw : normalizeTextList(copyResult.get("titles"))) {
+            String clean = TextUtils.cleanCopyText(raw);
+            if (!clean.isBlank() && !isBadCopyTitle(clean) && !titles.contains(clean)) {
+                titles.add(clean);
+            }
+            if (titles.size() >= 3) {
+                break;
+            }
+        }
+        for (String candidate : fallbackTitles) {
+            if (!candidate.isBlank() && !titles.contains(candidate)) {
+                titles.add(candidate);
+            }
+            if (titles.size() >= 3) {
+                break;
+            }
+        }
+        result.put("titles", titles.subList(0, Math.min(3, titles.size())));
+
+        List<Map<String, String>> script = new ArrayList<>();
+        if (copyResult.get("script") instanceof List<?> rawScript) {
+            for (Object item : rawScript) {
+                if (!(item instanceof Map<?, ?> section)) {
+                    continue;
+                }
+                String content = TextUtils.cleanCopyText(stringValue(section.get("content")));
+                if (content.isBlank()) {
+                    continue;
+                }
+                String sectionName = TextUtils.cleanCopyText(stringValue(section.get("section")));
+                script.add(CopywritingResult.scriptItem(
+                        sectionName.isBlank() ? "片段" : sectionName,
+                        TextUtils.cleanCopyText(stringValue(section.get("duration"))),
+                        content));
+            }
+        }
+        result.put("script", script.size() < 4 ? fallbackScript : script);
+
+        List<String> tags = new ArrayList<>();
+        for (String raw : normalizeTextList(copyResult.get("tags"))) {
+            String clean = TextUtils.cleanCopyText(raw);
+            if (clean.length() >= 2 && !tags.contains(clean)) {
+                tags.add(clean);
+            }
+        }
+        result.put("tags", tags.isEmpty() ? fallbackTags : tags);
+
+        String description = TextUtils.cleanCopyText(stringValue(copyResult.get("description")));
+        result.put("description", description.isBlank() ? "围绕「" + cleanTopic + "」的完整记录，文案风格：" + cleanStyle + "。" : description);
+        String pinned = TextUtils.cleanCopyText(stringValue(copyResult.get("pinned_comment")));
+        result.put("pinned_comment", pinned.isBlank() ? "你更想看" + cleanTopic + "里的哪一段继续展开？评论区告诉我。" : pinned);
         return result;
+    }
+
+    private boolean isBadCopyTitle(String title) {
+        if (title.contains("?") || title.contains("？") || title.endsWith("吗") || title.endsWith("呢")) {
+            return true;
+        }
+        if (title.startsWith("别直接") || title.startsWith("别一上来就")) {
+            return true;
+        }
+        for (String token : List.of("为什么", "如何", "怎么", "哪种", "哪类", "该怎么", "先做什么", "先拍什么",
+                "先跳什么", "更容易起量", "更容易进推荐", "更容易被推荐", "先做哪种切口", "教程", "攻略", "教你")) {
+            if (title.contains(token)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<String> normalizeTextList(Object value) {
+        return TextUtils.normalizeTextList(value, 0);
     }
 
     public Map<String, Object> runChat(Map<String, Object> data) {
@@ -487,25 +817,6 @@ public class LlmWorkspaceAgentService {
             usedTools.add("retrieval");
         }
         scratchpad.add(toolObservation("retrieval", Map.of("query", queryText, "limit", 4), observation));
-    }
-
-    /**
-     * 简单 Reflection：验证最终结果是否满足任务要求。
-     * 调用高级 Reflection 逻辑，传入空的 scratchpad 和 requiredFinalKeys。
-     * @param taskName 任务名称
-     * @param taskGoal 任务目标
-     * @param userPayload 用户输入数据
-     * @param responseContract 响应契约
-     * @param finalResult 最终结果
-     */
-    private void applyReflection(
-            String taskName,
-            String taskGoal,
-            Map<String, Object> userPayload,
-            String responseContract,
-            Map<String, Object> finalResult
-    ) {
-        applyReflectionAdvanced(taskName, taskGoal, userPayload, responseContract, finalResult, List.of(), List.of());
     }
 
     /**

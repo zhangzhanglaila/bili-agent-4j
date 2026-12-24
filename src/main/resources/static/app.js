@@ -1316,12 +1316,49 @@ function referenceGrid(items = [], compact = false) {
 }
 
 // 生成参考视频区块，统一处理空状态和说明文案。
-function referenceSection(items = [], title = '可直接参考的高表现视频', desc = '点击卡片可直接打开当前做得好的视频页面。') {
+function referenceSection(items = [], title = '可直接参考的高表现视频', desc = '点击卡片可直接打开当前做得好的视频页面。', notice = '') {
   const grid = referenceGrid(items, false);
+  const emptyHint = notice || '当前已优先按视频标题和主题检索同题材高表现视频；如果这一区块为空，通常是公开搜索结果过少或题材过窄。';
   return `
     <section class="copy-block" id="videoReferenceSection">
       <div class="block-title"><div><h4>${escapeHtml(title)}</h4><p>${escapeHtml(desc)}</p></div></div>
-      ${grid || '<div class="info-card"><h4>暂未找到强相关参考视频</h4><p>当前已优先按视频标题和主题检索同题材高表现视频；如果这一区块为空，通常是公开搜索结果过少或题材过窄。</p></div>'}
+      ${grid || `<div class="info-card"><h4>暂未找到强相关参考视频</h4><p>${escapeHtml(emptyHint)}</p></div>`}
+    </section>
+  `;
+}
+
+// 渲染同方向对标诊断区块：逐项分位对比、真正差在哪里、真正强在哪里、同方向好视频好在哪里、可执行改进动作。
+function diagnosisSection(perf = {}, analysis = {}) {
+  const diag = analysis.diagnosis || {};
+  const metrics = Array.isArray(diag.metrics) ? diag.metrics : (Array.isArray(perf.metrics) ? perf.metrics : []);
+  const insights = diag.benchmark_insights || analysis.benchmark_insights || {};
+  const topPeers = Array.isArray(insights.top_peers) ? insights.top_peers : [];
+  if (!metrics.length && !topPeers.length) return '';
+  const weaknesses = Array.isArray(diag.weaknesses) ? diag.weaknesses.filter(Boolean) : [];
+  const strengths = Array.isArray(diag.strengths) ? diag.strengths.filter(Boolean) : [];
+  const actions = Array.isArray(diag.improvement_actions) ? diag.improvement_actions.filter(Boolean) : [];
+  const isRelative = (diag.diagnosis_type || perf.diagnosis_type) === 'peer_relative';
+  const statusLabel = status => status === 'strength' ? '优势' : status === 'weakness' ? '短板' : '接近中位';
+  const statusClass = status => status === 'weakness' ? 'type-badge type-badge--danger' : 'type-badge';
+  const peerCount = Number(diag.peer_count || perf.peer_count || insights.peer_count || 0);
+  return `
+    <section class="copy-block" id="videoDiagnosisSection">
+      <div class="block-title"><div><h4>同方向对标诊断</h4><p>${isRelative ? `与 ${peerCount} 条同方向对标样本逐项分位对比，给出真正拉开差距的指标。` : '暂未获取足够同方向对标样本，以下为基于当前视频绝对指标的判断。'}</p></div></div>
+      ${metrics.length ? `<div class="summary-strip summary-strip--metrics">${metrics.map(item => `
+        <div class="stat-card" title="${escapeHtml(item.gap_text || '')}">
+          <h4>${escapeHtml(item.label || item.key || '')} <span class="${statusClass(item.status)}">${escapeHtml(statusLabel(item.status))}</span></h4>
+          <span class="stat-card__value">${escapeHtml(item.display || '')}</span>
+          <p>同方向中位 ${escapeHtml(item.peer_median_display || '-')} · 前10% ${escapeHtml(item.peer_top_display || '-')}</p>
+        </div>
+      `).join('')}</div>` : ''}
+      ${weaknesses.length ? `<article class="copy-card"><div class="card-head"><div><div class="meta-line">真正差在哪里</div><h4>短板指标</h4></div></div>${bulletList(weaknesses)}</article>` : ''}
+      ${strengths.length ? `<article class="copy-card"><div class="card-head"><div><div class="meta-line">真正强在哪里</div><h4>优势指标</h4></div></div>${bulletList(strengths)}</article>` : ''}
+      ${topPeers.length ? `<article class="copy-card"><div class="card-head"><div><div class="meta-line">同方向好视频好在哪里</div><h4>标杆样本</h4></div></div>
+        <div class="analysis-list">${topPeers.map(peer => `
+          <article class="analysis-item"><span class="analysis-item__dot"></span><p>${peer.url ? `<a href="${escapeHtml(peer.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(peer.title || '对标视频')}</a>` : escapeHtml(peer.title || '对标视频')}${peer.author ? `（${escapeHtml(peer.author)}）` : ''}：${escapeHtml(peer.why_better || '')}</p></article>
+        `).join('')}</div>
+      </article>` : ''}
+      ${actions.length ? `<article class="copy-card"><div class="card-head"><div><div class="meta-line">怎么改</div><h4>可执行改进动作</h4></div></div>${bulletList(actions)}</article>` : ''}
     </section>
   `;
 }
@@ -1547,6 +1584,7 @@ function videoResult(data) {
         <div class="performance-hero__side"><span class="performance-badge">${perf.is_hot ? '更像爆款' : '播放偏低'}</span><span class="performance-score">得分 ${escapeHtml(String(perf.score ?? 0))}</span></div>
       </section>
       <section class="copy-block" id="videoCoreInfoSection"><div class="block-title"><div><h4>当前视频核心信息</h4><p>以下数据来自当前视频链接自动解析结果。</p></div></div>${videoMetrics(resolved)}</section>
+      ${diagnosisSection(perf, analysis)}
       <section class="copy-block" id="videoReasonSection">
         <div class="block-title"><div><h4>${perf.is_hot ? '为什么这条视频容易火' : '为什么这条视频目前表现偏弱'}</h4><p>${perf.is_hot ? '从标题、互动率和赛道匹配度拆解原因。' : '先找出当前短板，再决定后续优化动作。'}</p></div></div>
         ${bulletList(points)}
@@ -1554,7 +1592,7 @@ function videoResult(data) {
       ${topicSection(topics, perf.is_hot ? '建议继续延展的后续题材' : '建议下一批优先尝试的题材', perf.is_hot ? '可以沿着这条视频的表现结构继续放大。' : '优先从更容易起量的切口重新测试。')}
       ${!perf.is_hot ? optimizeSection(titleSuggestions, coverSuggestion, contentSuggestions) : ''}
       ${data.copy_result ? `<section class="copy-block" id="videoCopySection"><div class="block-title"><div><h4>优化后可直接使用的文案</h4><p>当视频当前表现偏弱时，可直接拿下面这版标题和脚本做新一轮测试。</p></div></div>${copyResult(data.copy_result)}</section>` : ''}
-      ${referenceSection(data.reference_videos || [], perf.is_hot ? '同赛道高表现参考视频' : '建议直接对标的参考视频', '点击卡片可直接跳转到当前表现更好的视频页面。')}
+      ${referenceSection(data.reference_videos || [], perf.is_hot ? '同赛道高表现参考视频' : '建议直接对标的参考视频', '点击卡片可直接跳转到当前表现更好的视频页面。', data.reference_videos_notice || '')}
     </div>
   `;
 }

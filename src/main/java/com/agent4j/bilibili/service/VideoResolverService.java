@@ -109,6 +109,7 @@ public class VideoResolverService {
         result.put("tid", tid);
         result.put("tname", tname);
         result.put("title", title);
+        result.put("keywords", TextUtils.extractVideoKeywords(info.get("keywords")));
         result.put("topic", topic);
         result.put("style", style);
         result.put("duration", TextUtils.safeInt(info.get("duration")));

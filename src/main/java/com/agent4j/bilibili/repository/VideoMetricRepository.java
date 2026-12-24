@@ -98,14 +98,4 @@ public class VideoMetricRepository {
                 limit);
     }
 
-    /**
-     * 获取指定视频的最新指标快照。
-     *
-     * @param bvid BV 号
-     * @return 最新一条指标记录
-     */
-    public Map<String, Object> latestSnapshot(String bvid) {
-        List<Map<String, Object>> history = getHistory(bvid, 1);
-        return history.isEmpty() ? null : history.get(0);
-    }
 }

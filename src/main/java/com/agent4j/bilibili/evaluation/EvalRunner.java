@@ -57,7 +57,8 @@ public class EvalRunner {
         Object topicResult = result.get("topic_result");
         if (topicResult instanceof Map<?, ?> tr) {
             Object ideas = tr.get("ideas");
-            int expectedMinIdeas = readInt(expectations.get("min_ideas"), 1);
+            int expectedMinIdeas = readInt(expectations.get("topic_result_ideas_count"),
+                    readInt(expectations.get("min_ideas"), 1));
             checks.put("topic_ideas_count", ideas instanceof List<?> list && list.size() >= expectedMinIdeas);
         }
 
@@ -65,7 +66,8 @@ public class EvalRunner {
         Object copyResult = result.get("copy_result");
         if (copyResult instanceof Map<?, ?> cr) {
             Object titles = cr.get("titles");
-            int expectedMinTitles = readInt(expectations.get("min_titles"), 2);
+            int expectedMinTitles = readInt(expectations.get("copy_result_titles_count"),
+                    readInt(expectations.get("min_titles"), 2));
             checks.put("titles_count", titles instanceof List<?> list && list.size() >= expectedMinTitles);
 
             if (titles instanceof List<?> titleList) {
@@ -100,17 +102,51 @@ public class EvalRunner {
             checks.put("optimized_titles_count", titles instanceof List<?> list && !list.isEmpty());
         }
 
-        /* 高级分析字段检查 */
-        Object advancedAnalysis = result.get("advanced_analysis");
-        if (advancedAnalysis instanceof Map<?, ?> aa) {
-            checks.put("has_playbook", aa.containsKey("playbook"));
+        /* 分析字段检查：同方向对标诊断与数据驱动的高级分析 */
+        Object analysisRaw = result.get("analysis");
+        if (analysisRaw instanceof Map<?, ?> aa) {
+            checks.put("has_analysis_points", aa.get("analysis_points") instanceof List<?> list && !list.isEmpty());
+            checks.put("has_diagnosis", aa.get("diagnosis") instanceof Map<?, ?> diag && diag.containsKey("diagnosis_type"));
+            checks.put("has_benchmark_analysis", aa.get("benchmark_analysis") instanceof Map<?, ?> ba
+                    && ba.get("common_title_formulas") instanceof List<?>);
             checks.put("has_title_sets", aa.containsKey("advanced_title_sets"));
             checks.put("has_cover_plan", aa.containsKey("cover_plan"));
             checks.put("has_tag_strategy", aa.containsKey("tag_strategy"));
             checks.put("has_publish_strategy", aa.containsKey("publish_strategy"));
             checks.put("has_reusable_hit_points", aa.containsKey("reusable_hit_points"));
         }
+        Object performance = result.get("performance");
+        if (performance instanceof Map<?, ?> perf) {
+            checks.put("has_diagnosis_type", perf.containsKey("diagnosis_type"));
+        }
 
+        return checks;
+    }
+
+    /**
+     * 评估文案结果。
+     *
+     * @param result       文案结果
+     * @param expectations 期望条件
+     * @return 检查项结果
+     */
+    public Map<String, Boolean> evaluateCopyResult(Map<String, Object> result, Map<String, Object> expectations) {
+        Map<String, Boolean> checks = new LinkedHashMap<>();
+        List<String> titles = new ArrayList<>();
+        if (result.get("titles") instanceof List<?> list) {
+            for (Object item : list) {
+                titles.add(String.valueOf(item));
+            }
+        }
+        int expectedTitles = readInt(expectations.get("titles_count"), 3);
+        checks.put("titles_count", titles.size() >= expectedTitles);
+        if (Boolean.TRUE.equals(expectations.getOrDefault("no_question_titles", Boolean.TRUE))) {
+            checks.put("no_question_titles", checkNoQuestionTitles(titles));
+        }
+        int minSections = readInt(expectations.get("script_min_sections"), 4);
+        checks.put("script_quality", checkScriptQuality(result.get("script"), minSections));
+        int minTags = readInt(expectations.get("tags_count_min"), 5);
+        checks.put("tags_quality", checkTagsQuality(result.get("tags"), minTags, 2));
         return checks;
     }
 
@@ -146,6 +182,7 @@ public class EvalRunner {
                 checks = switch (module) {
                     case "module_create" -> evaluateCreateResult(result, expectations);
                     case "module_analyze" -> evaluateAnalyzeResult(result, expectations);
+                    case "copy" -> evaluateCopyResult(result, expectations);
                     default -> Map.of("unknown_module", false);
                 };
 

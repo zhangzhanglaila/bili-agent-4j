@@ -135,6 +135,10 @@ public class TopicDataService {
         payload.put("source", videoMetric.getSource());
         payload.put("url", videoMetric.getUrl());
         payload.put("estimated", Boolean.TRUE.equals(videoMetric.getExtra().get("estimated")));
+        payload.put("favorite_rate", videoMetric.getFavorite() / (double) Math.max(videoMetric.getView(), 1));
+        payload.put("coin_rate", videoMetric.getCoin() / (double) Math.max(videoMetric.getView(), 1));
+        payload.put("reply_rate", videoMetric.getReply() / (double) Math.max(videoMetric.getView(), 1));
+        payload.put("share_rate", videoMetric.getShare() / (double) Math.max(videoMetric.getView(), 1));
         return payload;
     }
 
@@ -224,10 +228,13 @@ public class TopicDataService {
      * @return 综合评分
      */
     public double scoreVideo(VideoMetrics video) {
-        double traffic = Math.log10(Math.max(video.getView(), 1));
-        double interaction = video.getLikeRate() * 100 + video.getCompletionRate() * 10;
-        double competitionPenalty = 1 / Math.max(video.getCompetitionScore() * 100000 + 1, 1);
-        return traffic + interaction + competitionPenalty;
+        double traffic = Math.min(1.0, Math.max(0.0, (Math.log10(Math.max(video.getView(), 1)) - 2.0) / 5.0));
+        double like = Math.min(1.0, Math.max(0.0, video.getLikeRate() / 0.08));
+        double completion = Math.min(1.0, Math.max(0.0, video.getCompletionRate() / 0.60));
+        double competition = Math.max(0.0, video.getCompetitionScore());
+        double competitionFactor = 1.0 / (1.0 + competition);
+        double raw = 0.40 * traffic + 0.25 * like + 0.20 * completion + 0.15 * competitionFactor;
+        return Math.round(Math.max(0.0, Math.min(1.0, raw)) * 10000.0) / 100.0;
     }
 
     /**
@@ -236,17 +243,28 @@ public class TopicDataService {
      * @param videos 视频指标列表
      */
     public void fillCompetitionScores(List<VideoMetrics> videos) {
+        if (videos == null || videos.isEmpty()) {
+            return;
+        }
         Map<String, List<VideoMetrics>> buckets = new LinkedHashMap<>();
         for (VideoMetrics video : videos) {
             List<String> tags = extractKeywords(video.getTitle());
             String key = tags.isEmpty() ? "通用" : tags.get(0);
             buckets.computeIfAbsent(key, ignored -> new ArrayList<>()).add(video);
         }
+        double totalDocs = Math.max(videos.size(), 1);
+        double totalViews = videos.stream().mapToDouble(video -> Math.max(video.getView(), 0)).sum();
+        if (totalViews <= 0) {
+            totalViews = 1.0;
+        }
         for (List<VideoMetrics> group : buckets.values()) {
-            double totalView = group.stream().mapToDouble(VideoMetrics::getView).sum();
-            double competition = group.size() / Math.max(totalView, 1.0);
+            double groupView = group.stream().mapToDouble(video -> Math.max(video.getView(), 0)).sum();
+            double docShare = group.size() / totalDocs;
+            double viewShare = groupView > 0 ? groupView / totalViews : 0.0;
+            double competition = viewShare > 0 ? docShare / viewShare : 10.0;
+            double rounded = Math.round(competition * 1_000_000.0) / 1_000_000.0;
             for (VideoMetrics video : group) {
-                video.setCompetitionScore(competition);
+                video.setCompetitionScore(rounded);
             }
         }
     }

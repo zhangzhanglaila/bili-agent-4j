@@ -34,6 +34,7 @@ public class WorkspaceService {
     private final LlmWorkspaceAgentService llmWorkspaceAgentService;
     private final CacheService cacheService;
     private final PartitionPlaybookService partitionPlaybookService;
+    private final VideoDiagnosisService videoDiagnosisService;
 
     /**
      * 创建工作台服务并注入所需依赖
@@ -51,6 +52,7 @@ public class WorkspaceService {
      * @param llmWorkspaceAgentService 工作台 Agent 服务
      * @param cacheService LLM 响应缓存服务
      * @param partitionPlaybookService 分区内容手册服务
+     * @param videoDiagnosisService 视频诊断服务
      */
     public WorkspaceService(
             AppProperties properties,
@@ -66,7 +68,8 @@ public class WorkspaceService {
             LlmClientService llmClientService,
             LlmWorkspaceAgentService llmWorkspaceAgentService,
             CacheService cacheService,
-            PartitionPlaybookService partitionPlaybookService
+            PartitionPlaybookService partitionPlaybookService,
+            VideoDiagnosisService videoDiagnosisService
     ) {
         this.properties = properties;
         this.topicService = topicService;
@@ -82,6 +85,7 @@ public class WorkspaceService {
         this.llmWorkspaceAgentService = llmWorkspaceAgentService;
         this.cacheService = cacheService;
         this.partitionPlaybookService = partitionPlaybookService;
+        this.videoDiagnosisService = videoDiagnosisService;
     }
 
     /**
@@ -229,7 +233,10 @@ public class WorkspaceService {
 
         if (llmClientService.available()) {
             try {
-                return llmWorkspaceAgentService.runModuleCreate(data);
+                Map<String, Object> llmResult = llmWorkspaceAgentService.finalizeModuleCreateResult(
+                        llmWorkspaceAgentService.runModuleCreate(data), data);
+                cacheService.creatorCache().set(cacheKey, llmResult);
+                return llmResult;
             } catch (Exception exception) {
                 if (llmClientService.shouldSkipSameProviderFallback(exception)) {
                     throw new IllegalStateException("LLM 服务当前不可用：" + llmClientService.formatLlmError(exception));
@@ -256,7 +263,8 @@ public class WorkspaceService {
         payload.put("partition", partition);
         payload.put("style", style);
         payload.put("topic_result", topicResult);
-        payload.put("copy_result", copyResult);
+        payload.put("copy_result", llmWorkspaceAgentService.normalizeCopyResultPayload(
+                copyResultToMap(copyResult), chosenTopic, style));
         payload.put("chosen_topic", chosenTopic);
 
         /* 写入缓存 */
@@ -311,24 +319,24 @@ public class WorkspaceService {
                 readIntegerList(resolved.get("up_ids")),
                 stringValue(resolved.get("topic"))
         );
-        OptimizationSuggestion optimizeResult = optimizationService.run(
-                stringValue(resolved.get("bv_id")),
-                castVideoMetrics(topicResult.get("videos"))
-        );
-        Map<String, Object> performance = classifyVideoPerformance(resolved);
+        Object topicVideos = topicResult.get("videos");
+        Map<String, Object> performance = classifyVideoPerformance(resolved, topicVideos);
+        Map<String, Object> optimizeResult;
         Object copyResult = null;
         Map<String, Object> analysis;
         if (Boolean.TRUE.equals(performance.get("is_hot"))) {
+            optimizeResult = optimizationService.buildRuleOptimizationPayload(resolved, performance, castVideoMetrics(topicVideos));
             analysis = buildHotAnalysis(resolved, performance, topicResult);
         } else {
+            optimizeResult = optimizationService.buildRuleOptimizationPayload(resolved, performance, castVideoMetrics(topicVideos));
             copyResult = runCopy(
-                    stringValue(resolved.getOrDefault("topic", resolved.getOrDefault("title", "视频优化"))),
+                    stringValue(resolved.getOrDefault("title", resolved.getOrDefault("topic", "视频优化"))),
                     stringValue(resolved.getOrDefault("style", "干货"))
             );
             analysis = buildLowPerformanceAnalysis(resolved, performance, optimizeResult, topicResult);
         }
 
-        /* 高级分析：分区手册 + 标题组合 + 封面方案 + 标签策略 + 发布策略 + 爆款要素 */
+        /* 高级分析：基于真实对标数据与诊断结果生成 */
         List<Map<String, Object>> refVideos = referenceVideoService.buildReferenceVideosFromMarketSnapshot(
                 marketSnapshot,
                 stringValue(resolved.get("bv_id")),
@@ -348,6 +356,8 @@ public class WorkspaceService {
         payload.put("analysis", analysis);
         payload.put("advanced_analysis", advancedAnalysis);
         payload.put("reference_videos", refVideos);
+        payload.put("reference_videos_notice", partitionPlaybookService.buildReferenceVideosNotice(refVideos, marketSnapshot));
+        payload.put("runtime_mode", "rules");
 
         /* 写入缓存 */
         cacheService.videoCache().set(videoCacheKey, payload);
@@ -440,104 +450,22 @@ public class WorkspaceService {
     }
 
     /**
-     * 根据播放和互动指标判断视频表现
+     * 根据播放和互动指标判断视频表现（同方向对标分位对比，样本不足时退回绝对阈值）
      * @param resolved 已解析视频数据
-     * @return 热度标签、评分和原因说明
+     * @return 热度标签、评分、原因说明与结构化诊断
      */
     public Map<String, Object> classifyVideoPerformance(Map<String, Object> resolved) {
-        Map<String, Object> stats = map(resolved.get("stats"));
-        int view = TextUtils.safeInt(stats.get("view"));
-        int favorite = TextUtils.safeInt(stats.get("favorite"));
-        double likeRate = TextUtils.safeDouble(stats.get("like_rate"));
-        double coinRate = TextUtils.safeDouble(stats.get("coin_rate"));
-        double favoriteRate = TextUtils.safeDouble(stats.get("favorite_rate"));
+        return videoDiagnosisService.classifyVideoPerformance(resolved, List.of());
+    }
 
-        int score = 50;
-        List<String> reasons = new ArrayList<>();
-
-        if (view >= 500000) {
-            score += 18;
-            reasons.add("当前播放 " + view + "，已经是明显爆款量级。");
-        } else if (view >= 200000) {
-            score += 16;
-            reasons.add("当前播放 " + view + "，已经具备很强的自然放大能力。");
-        } else if (view >= 100000) {
-            score += 14;
-            reasons.add("当前播放 " + view + "，已经达到明显起量水平。");
-        } else if (view >= 50000) {
-            score += 11;
-            reasons.add("当前播放 " + view + "，处于比较健康的流量区间。");
-        } else if (view >= 20000) {
-            score += 8;
-            reasons.add("当前播放 " + view + "，有一定自然流量基础。");
-        } else if (view >= 10000) {
-            score += 5;
-            reasons.add("当前播放 " + view + "，已经有基础曝光，但离更大放量还有距离。");
-        } else if (view >= 3000) {
-            score += 2;
-            reasons.add("当前播放 " + view + "，还处于早期验证阶段。");
-        } else {
-            reasons.add("当前播放 " + view + "，整体曝光偏弱，仍有明显提升空间。");
-        }
-
-        if (favoriteRate >= 0.03 || favorite >= 5000) {
-            score += 16;
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，说明内容留存价值非常强。");
-        } else if (favoriteRate >= 0.02 || favorite >= 2000) {
-            score += 13;
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，内容具备较强复用价值。");
-        } else if (favoriteRate >= 0.012 || favorite >= 800) {
-            score += 10;
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，收藏表现已经不错。");
-        } else if (favoriteRate >= 0.008 || favorite >= 300) {
-            score += 7;
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，内容开始体现留存价值。");
-        } else if (favoriteRate >= 0.004 || favorite >= 100) {
-            score += 4;
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，有一定收藏价值，但还不够强。");
-        } else {
-            reasons.add("收藏 " + favorite + "、收藏率 " + formatPercent(favoriteRate) + "，说明内容的留存价值还不够突出。");
-        }
-
-        if (likeRate >= 0.08) {
-            score += 8;
-            reasons.add("点赞率 " + formatPercent(likeRate) + "，互动质量很高。");
-        } else if (likeRate >= 0.05) {
-            score += 6;
-            reasons.add("点赞率 " + formatPercent(likeRate) + "，互动质量较高。");
-        } else if (likeRate >= 0.03) {
-            score += 4;
-            reasons.add("点赞率 " + formatPercent(likeRate) + "，基本达到可继续放大的水平。");
-        } else if (likeRate >= 0.015) {
-            score += 2;
-            reasons.add("点赞率 " + formatPercent(likeRate) + "，基础互动尚可。");
-        } else {
-            reasons.add("点赞率 " + formatPercent(likeRate) + "，说明内容共鸣还不够强。");
-        }
-
-        if (coinRate >= 0.008) {
-            score += 4;
-            reasons.add("投币率 " + formatPercent(coinRate) + "，用户认可度较高。");
-        } else if (coinRate >= 0.005) {
-            score += 3;
-            reasons.add("投币率 " + formatPercent(coinRate) + "，有一定深度认可。");
-        } else if (coinRate >= 0.002) {
-            score += 1;
-            reasons.add("投币率 " + formatPercent(coinRate) + "，有少量高意愿互动。");
-        } else {
-            reasons.add("投币率 " + formatPercent(coinRate) + "，深度认可仍然偏弱。");
-        }
-
-        score = Math.min(96, Math.max(50, score));
-        boolean hot = score >= 82;
-
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("label", hot ? "热门爆款" : "播放偏低");
-        payload.put("is_hot", hot);
-        payload.put("score", score);
-        payload.put("reasons", reasons);
-        payload.put("summary", hot ? "这条视频更接近热门爆款，可重点拆解它为什么能火。" : "这条视频当前更像播放偏低的视频，优先做针对性优化。");
-        return payload;
+    /**
+     * 根据视频表现与同方向对标样本做分位诊断
+     * @param resolved 已解析视频数据
+     * @param peers 同方向对标样本（市场快照、视频指标列表或样本列表）
+     * @return 热度标签、评分、原因说明与结构化诊断
+     */
+    public Map<String, Object> classifyVideoPerformance(Map<String, Object> resolved, Object peers) {
+        return videoDiagnosisService.classifyVideoPerformance(resolved, peers);
     }
 
     /**
@@ -545,43 +473,27 @@ public class WorkspaceService {
      * @param resolved 已解析视频数据
      * @param performance 表现判断结果
      * @param topicResult 选题结果
-     * @return 分析要点和后续选题
+     * @return 分析要点、后续选题、优势/短板、对标洞察与诊断区块
      */
     public Map<String, Object> buildHotAnalysis(Map<String, Object> resolved, Map<String, Object> performance, Map<String, Object> topicResult) {
-        List<String> followupTopics = readTopicIdeas(topicResult).stream().map(TopicIdea::getTopic).filter(value -> !value.isBlank()).limit(3).collect(Collectors.toList());
-        List<String> analysisPoints = new ArrayList<>(readStringList(performance.get("reasons")));
-        analysisPoints.addAll(inspectTitleStrength(stringValue(resolved.get("title"))));
-        analysisPoints.add("当前分区为 " + stringValue(resolved.getOrDefault("partition_label", resolved.getOrDefault("partition", "未知分区"))) + "，说明视频题材与该分区受众存在较高匹配度。");
-        if (!followupTopics.isEmpty()) {
-            analysisPoints.add("围绕当前视频继续延展，仍然有可继续放大的选题空间。");
-        }
-        return Map.of("analysis_points", analysisPoints, "followup_topics", followupTopics);
+        return videoDiagnosisService.buildHotAnalysis(resolved, performance, topicResult);
     }
 
     /**
      * 为低表现视频整理优化分析
      * @param resolved 已解析视频数据
      * @param performance 表现判断结果
-     * @param optimizeResult 优化建议
+     * @param optimizeResult 优化建议（Map 或 OptimizationSuggestion）
      * @param topicResult 选题结果
-     * @return 问题原因和优化方向结果
+     * @return 问题原因、优化方向、标杆对比与诊断区块
      */
     public Map<String, Object> buildLowPerformanceAnalysis(
             Map<String, Object> resolved,
             Map<String, Object> performance,
-            OptimizationSuggestion optimizeResult,
+            Object optimizeResult,
             Map<String, Object> topicResult
     ) {
-        List<String> nextTopics = readTopicIdeas(topicResult).stream().map(TopicIdea::getTopic).filter(value -> !value.isBlank()).limit(3).collect(Collectors.toList());
-        List<String> analysisPoints = new ArrayList<>(readStringList(performance.get("reasons")));
-        analysisPoints.add(optimizeResult.getDiagnosis());
-        return Map.of(
-                "analysis_points", analysisPoints,
-                "next_topics", nextTopics,
-                "title_suggestions", optimizeResult.getOptimizedTitles().stream().limit(2).collect(Collectors.toList()),
-                "cover_suggestion", optimizeResult.getCoverSuggestion(),
-                "content_suggestions", optimizeResult.getContentSuggestions().stream().limit(5).collect(Collectors.toList())
-        );
+        return videoDiagnosisService.buildLowPerformanceAnalysis(resolved, performance, optimizeResult, topicResult);
     }
 
     /**
@@ -621,9 +533,14 @@ public class WorkspaceService {
         payload.put("style", stringOrDefault(result, "style", style));
         payload.put("chosen_topic", stringOrDefault(result, "chosen_topic", seedTopic));
         payload.put("topic_result", result.get("topic_result") == null ? runTopic(partition, List.of(), seedTopic) : toMap(result.get("topic_result")));
-        payload.put("copy_result", copywritingService.run(
+        CopywritingResult fallbackCopy = copywritingService.run(
                 stringOrDefault(result, "chosen_topic", seedTopic),
                 null,
+                stringOrDefault(result, "style", style)
+        );
+        payload.put("copy_result", llmWorkspaceAgentService.normalizeCopyResultPayload(
+                copyResultToMap(fallbackCopy),
+                stringOrDefault(result, "chosen_topic", seedTopic),
                 stringOrDefault(result, "style", style)
         ));
         payload.put("runtime_mode", "llm_agent");
@@ -646,27 +563,46 @@ public class WorkspaceService {
                         + "要求：resolved, performance, topic_result, optimize_result, copy_result, analysis 都要返回。"
         );
 
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("resolved", resolved);
-        payload.put("performance", result.get("performance") == null ? classifyVideoPerformance(resolved) : toMap(result.get("performance")));
-        payload.put("topic_result", result.get("topic_result") == null
+        Map<String, Object> resultMap = result == null ? new LinkedHashMap<>() : map(result);
+        Map<String, Object> topicResult = resultMap.get("topic_result") == null
                 ? runTopic(stringValue(resolved.get("partition")), readIntegerList(resolved.get("up_ids")), stringValue(resolved.get("topic")))
-                : toMap(result.get("topic_result")));
-        payload.put("optimize_result", optimizationService.run(stringValue(resolved.get("bv_id")), List.of()));
-        boolean hot = Boolean.TRUE.equals(map(payload.get("performance")).get("is_hot"));
-        payload.put("copy_result", hot ? null : runCopy(
-                stringValue(resolved.getOrDefault("topic", resolved.getOrDefault("title", "视频优化"))),
-                stringValue(resolved.getOrDefault("style", "干货"))
-        ));
-        payload.put("analysis", hot
-                ? buildHotAnalysis(resolved, map(payload.get("performance")), map(payload.get("topic_result")))
-                : buildLowPerformanceAnalysis(resolved, map(payload.get("performance")), optimizationService.run(stringValue(resolved.get("bv_id")), List.of()), map(payload.get("topic_result"))));
-        payload.put("reference_videos", referenceVideoService.buildReferenceVideosFromMarketSnapshot(
+                : map(resultMap.get("topic_result"));
+        Map<String, Object> performance = videoDiagnosisService.normalizeModulePerformancePayload(
+                resultMap.get("performance") == null ? null : map(resultMap.get("performance")),
+                resolved,
+                marketSnapshot
+        );
+        boolean hot = Boolean.TRUE.equals(performance.get("is_hot"));
+        Object ruleOptimize = optimizationService.buildRuleOptimizationPayload(resolved, performance, castVideoMetrics(topicResult.get("videos")));
+        Map<String, Object> optimizeResult = resultMap.get("optimize_result") == null
+                ? map(ruleOptimize)
+                : map(resultMap.get("optimize_result"));
+        Map<String, Object> analysis = partitionPlaybookService.normalizeModuleAnalysisPayload(
+                resultMap,
+                resolved,
+                performance,
+                topicResult,
+                optimizeResult,
+                List.of()
+        );
+        List<Map<String, Object>> referenceVideos = referenceVideoService.buildReferenceVideosFromMarketSnapshot(
                 marketSnapshot,
                 stringValue(resolved.get("bv_id")),
                 referenceVideoService.buildReferenceQueryText(resolved, ""),
                 resolved
+        );
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("resolved", resolved);
+        payload.put("performance", performance);
+        payload.put("topic_result", topicResult);
+        payload.put("optimize_result", optimizeResult);
+        payload.put("copy_result", hot ? null : runCopy(
+                stringValue(resolved.getOrDefault("title", resolved.getOrDefault("topic", "视频优化"))),
+                stringValue(resolved.getOrDefault("style", "干货"))
         ));
+        payload.put("analysis", analysis);
+        payload.put("reference_videos", referenceVideos);
+        payload.put("reference_videos_notice", partitionPlaybookService.buildReferenceVideosNotice(referenceVideos, marketSnapshot));
         payload.put("runtime_mode", "llm_agent");
         payload.put("agent_trace", List.of("llm_direct_fallback"));
         return payload;
@@ -679,6 +615,23 @@ public class WorkspaceService {
      * @param idea 补充创意
      * @return 种子选题文本
      */
+    /**
+     * 将文案结果对象转换为与前端口径一致的 snake_case Map。
+     * @param result 文案结果对象
+     * @return 文案结果 Map
+     */
+    private Map<String, Object> copyResultToMap(CopywritingResult result) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("topic", result.getTopic());
+        payload.put("style", result.getStyle());
+        payload.put("titles", result.getTitles());
+        payload.put("script", result.getScript());
+        payload.put("description", result.getDescription());
+        payload.put("tags", result.getTags());
+        payload.put("pinned_comment", result.getPinnedComment());
+        return payload;
+    }
+
     private String buildSeedTopic(String field, String direction, String idea) {
         String profile = refineCreatorProfile(field, direction, idea);
         String rawIdea = stringValue(idea);
@@ -705,31 +658,6 @@ public class WorkspaceService {
             return "颜值向舞蹈账号";
         }
         return profile.isBlank() ? "这类账号" : profile;
-    }
-
-    /**
-     * 检查标题中的亮点信号
-     * @param title 视频标题
-     * @return 标题优势说明列表
-     */
-    private List<String> inspectTitleStrength(String title) {
-        List<String> points = new ArrayList<>();
-        if (title.matches(".*\\d.*")) {
-            points.add("标题里有数字或年份，信息密度更高。");
-        }
-        if (title.contains("为什么") || title.contains("如何") || title.contains("别再") || title.contains("终于") || title.contains("实测") || title.contains("教程") || title.contains("攻略")) {
-            points.add("标题具有明确的问题导向或结果导向。");
-        }
-        if (title.contains("！") || title.contains("?") || title.contains("？")) {
-            points.add("标题带有情绪张力或悬念。");
-        }
-        if (title.length() >= 8 && title.length() <= 28) {
-            points.add("标题长度适中，表达相对集中。");
-        }
-        if (points.isEmpty()) {
-            points.add("标题主题明确，但还可以继续强化结果感和反差感。");
-        }
-        return points;
     }
 
     /**
@@ -785,18 +713,6 @@ public class WorkspaceService {
     }
 
     /**
-     * 将原始列表转换为字符串列表
-     * @param raw 原始列表对象
-     * @return 字符串列表
-     */
-    private List<String> readStringList(Object raw) {
-        if (!(raw instanceof List<?> list)) {
-            return List.of();
-        }
-        return list.stream().map(String::valueOf).collect(Collectors.toList());
-    }
-
-    /**
      * 将任意映射对象转换为字符串键 Map
      * @param raw 原始映射对象
      * @return 转换后的 Map 结果
@@ -842,15 +758,6 @@ public class WorkspaceService {
     private String stringOrDefault(JsonNode node, String field, String fallback) {
         String value = JsonUtils.text(node, field);
         return value == null || value.isBlank() ? fallback : value;
-    }
-
-    /**
-     * 将小数格式化为百分比字符串
-     * @param value 百分比小数值
-     * @return 百分比文本
-     */
-    private String formatPercent(double value) {
-        return String.format(Locale.ROOT, "%.2f%%", value * 100);
     }
 
     /**
